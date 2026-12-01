@@ -9,6 +9,10 @@
   WORKER_ZOMBIE_SCAN_SECONDS   僵尸扫描间隔,默认 30。
   WORKER_AUTO_RESUME           1(默认)=自动重排队心跳过期的僵尸 run;
                                0=只执行队列,不做恢复(留给页面 reaper)。
+  CONTEXT_JOBS                 1=另起一条「项目背景卡」认领线程(写作台的
+                               autowriter.project_context);默认不起。它和
+                               上面的 run 槽位互不相干,其余开关见
+                               context_card/settings.py 与 docs/context-card.md。
   另需 SUPABASE_URL / SUPABASE_KEY / MOONSHOT_API_KEY 等业务密钥,
   见 .streamlit/secrets.toml.example 与 docs/railway-deploy.md。
 """
@@ -166,6 +170,17 @@ def _try_dispatch_one(db, active: list[dict]) -> bool:
     return False
 
 
+def _start_context_jobs(stop_event: threading.Event, **kwargs) -> threading.Thread | None:
+    """按 CONTEXT_JOBS 起背景卡线程;没开或起失败都返回 None,绝不让 worker 起不来。"""
+    try:
+        from context_card.runner import start_context_thread
+
+        return start_context_thread(stop_event, **kwargs)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[worker] 背景卡线程没起来(%s),流水线照常", type(e).__name__)
+        return None
+
+
 def main() -> None:
     logging.basicConfig(
         level=logging.INFO,
@@ -194,6 +209,10 @@ def main() -> None:
         "[worker] 启动 %s · poll=%ss · concurrent=%s · zombie_scan=%ss · auto_resume=%s",
         VERSION, POLL_SECONDS, MAX_CONCURRENT, ZOMBIE_SCAN_SECONDS, AUTO_RESUME,
     )
+
+    # 项目背景卡认领线程:独立于 run 槽位,默认关(CONTEXT_JOBS=1 才起)。
+    # 它自己出错只会让自己退出,不影响下面的流水线主循环。
+    _start_context_jobs(_STOP)
 
     active: list[dict] = []
     last_zombie_scan = 0.0

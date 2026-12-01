@@ -52,6 +52,7 @@ stage 就少一次重跑。
 | `WORKER_MAX_CONCURRENT_RUNS` | | 默认 1 |
 | `WORKER_ZOMBIE_SCAN_SECONDS` | | 僵尸扫描间隔,默认 30 |
 | `WORKER_AUTO_RESUME` | | `0` 关闭自动接续(默认开) |
+| `CONTEXT_JOBS` | | 只配 worker。`1` = 起写作台「项目背景卡」认领线程(默认不起)。其余 `CONTEXT_*` 开关和开启步骤见 [context-card.md](context-card.md) |
 
 密钥解析次序:st.secrets(若有 secrets.toml)→ 环境变量。Railway 上不需要
 也不建议再放 secrets.toml。
