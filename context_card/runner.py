@@ -2,12 +2,16 @@
 一条独立线程、一次只做一单, 不进 active 列表, 不占流水线的并发额度。
 
 每一轮(tick):
-  1. 僵尸回收: building 行心跳停了 ≥ CONTEXT_STALE_MINUTES → attempts 没满就放回 pending,
-     满了标 failed(stale)。条件更新, 心跳新鲜的活单碰不到。
+  1. 僵尸回收: building 行心跳停了 ≥ CONTEXT_STALE_MINUTES → 同项目已有更新的一版就标 failed(superseded);
+     否则 attempts 没满放回 pending, 满了标 failed(stale)。条件更新, 心跳新鲜的活单碰不到。
+     每行各自 try: 一行撞了唯一索引或网络抖动, 只跳过这一行, 不挡后面的认领。
   2. 月度上限: 本月(北京时间)认领次数 ≥ CONTEXT_MONTHLY_JOB_CAP → 不认领, 行留在 pending,
      下个月或调高上限后自动接着做。只打一行计数日志, 不抛异常。
-  3. 认领一条静置够久的 pending(CAS: status=pending 且 attempts=读到的值 → building),
-     起心跳, 跑 stages.build_card, 带令牌写回 ready / failed / 放回 pending。
+  3. 认领一条静置够久、同项目没有 building 行的 pending(CAS: status=pending 且 attempts=读到的值 → building),
+     起心跳, 跑 stages.build_card, 带令牌写回 ready / failed / 放回 pending(有更新的一版就 failed(superseded))。
+
+attempts 是认领次数(月度上限按它算, 从严)。「最多认领几次」扣掉退还的: worker 停机打断(stopping)、
+认领被收回后行又回到 pending 的那几次记在 run.refunded, 不算; 连退还在内最多 max_attempts + 2 次。
 
 日志只有: 8 位 id 前缀、版本号、状态、模式、调用次数、加权 token、成本、耗时、失败类别、计数。
 """
@@ -28,6 +32,8 @@ from context_card.store import ContextStore, month_start_iso, parse_ts
 logger = logging.getLogger("context_card")
 
 HEARTBEAT_SECONDS = 60
+# 退还之外的硬上限: attempts(含退还的)到 max_attempts + REFUND_SLACK 就不再认领, 防一行反复被打断。
+REFUND_SLACK = 2
 
 
 def _id8(v: Any) -> str:
@@ -36,6 +42,18 @@ def _id8(v: Any) -> str:
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _run_of(row: dict) -> dict:
+    run = row.get("run")
+    return dict(run) if isinstance(run, dict) else {}
+
+
+def _refunds(row: dict) -> int:
+    try:
+        return max(0, int(_run_of(row).get("refunded") or 0))
+    except (TypeError, ValueError):
+        return 0
 
 
 class _Heartbeat:
@@ -113,26 +131,54 @@ class ContextRunner:
                 logger.warning("[context] 本月认领 %d 次, 已到上限 %d; %d 条 pending 留到下月或调高上限",
                                used, self.settings.monthly_job_cap, len(rows))
             return "cap"
+        try:
+            busy = self.store.building_projects()
+        except Exception as exc:  # noqa: BLE001 — 读不到就不跳过, 撞索引的那一行下面会单独接住
+            logger.warning("[context] 读整理中的项目失败(%s)", type(exc).__name__)
+            busy = set()
         for row in rows:
+            if str(row.get("project_id") or "") in busy:
+                continue
             attempts = int(row.get("attempts") or 0)
             token = self.clock().isoformat()
-            if self.store.try_claim(row["id"], attempts, token):
+            try:
+                claimed = self.store.try_claim(row["id"], attempts, token)
+            except Exception as exc:  # noqa: BLE001 — 一行认领出错不挡别的项目
+                logger.warning("[context] row=%s 认领失败(%s), 跳过", _id8(row["id"]), type(exc).__name__)
+                continue
+            if claimed:
                 return self.run_job(row["id"], token, attempts + 1)
         return "idle"
+
+    def _attempts_left(self, row: dict) -> bool:
+        attempts = int(row.get("attempts") or 0)
+        return (attempts - _refunds(row) < self.settings.max_attempts
+                and attempts < self.settings.max_attempts + REFUND_SLACK)
+
+    def _newer(self, row: dict) -> bool:
+        try:
+            return self.store.newer_version_exists(row.get("project_id"), row.get("version"))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[context] 查更新的一版失败(%s)", type(exc).__name__)
+            return False
 
     def _eligible(self, now: datetime) -> list[dict]:
         out = []
         for row in self.store.list_pending():
             attempts = int(row.get("attempts") or 0)
-            if attempts >= self.settings.max_attempts:
-                if self.store.fail_pending(row["id"], attempts, "attempts"):
-                    logger.warning("[context] row=%s 认领次数已满, 标 failed(attempts)", _id8(row["id"]))
+            if not self._attempts_left(row):
+                try:
+                    if self.store.fail_pending(row["id"], attempts, "attempts"):
+                        logger.warning("[context] row=%s 认领次数已满, 标 failed(attempts)", _id8(row["id"]))
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("[context] row=%s 标 failed 失败(%s)", _id8(row["id"]), type(exc).__name__)
                 continue
             anchors = [a for a in (parse_ts(row.get("created_at")), parse_ts(row.get("updated_at"))) if a]
             ready_at = (max(anchors) + timedelta(seconds=self.settings.debounce_seconds)) if anchors else now
-            nb = parse_ts(row.get("not_before"))
-            if nb and nb > ready_at:
-                ready_at = nb
+            for col in ("claimable_at", "not_before"):
+                nb = parse_ts(row.get(col))
+                if nb and nb > ready_at:
+                    ready_at = nb
             if ready_at <= now:
                 out.append(row)
         return out
@@ -146,12 +192,33 @@ class ContextRunner:
             logger.warning("[context] 僵尸扫描读取失败(%s)", type(exc).__name__)
             return 0
         for row in stale:
-            attempts = int(row.get("attempts") or 0)
-            to = "pending" if attempts < self.settings.max_attempts else "failed"
-            if self.store.reclaim(row, cutoff, to_status=to, error_class="stale"):
+            try:
+                to = self._reclaim_one(row, cutoff)
+            except Exception as exc:  # noqa: BLE001 — 一行回收出错不挡别的行, 也不挡认领
+                logger.warning("[context] row=%s 回收失败(%s), 跳过", _id8(row.get("id")), type(exc).__name__)
+                continue
+            if to:
                 n += 1
-                logger.warning("[context] row=%s 心跳停了, 回收为 %s(attempts=%d)", _id8(row["id"]), to, attempts)
+                logger.warning("[context] row=%s 心跳停了, 回收为 %s(attempts=%s)",
+                               _id8(row["id"]), to, row.get("attempts"))
         return n
+
+    def _reclaim_one(self, row: dict, cutoff: str) -> str | None:
+        if self._newer(row):
+            to, cls = "failed", "superseded"
+        elif self._attempts_left(row):
+            to, cls = "pending", "stale"
+        else:
+            to, cls = "failed", "stale"
+        try:
+            ok = self.store.reclaim(row, cutoff, to_status=to, error_class=cls)
+        except Exception:
+            if to != "pending":
+                raise
+            # 放回 pending 撞了「一个项目一行 pending」的唯一索引: 写作台刚开了新的一版
+            to, cls = "failed", "superseded"
+            ok = self.store.reclaim(row, cutoff, to_status=to, error_class=cls)
+        return f"{to}({cls})" if ok else None
 
     # ── 单任务 ──
     def _job_input(self, row: dict) -> JobInput:
@@ -187,24 +254,44 @@ class ContextRunner:
                 return None
             try:
                 job = self._job_input(row)
-                result = build_card(job, llm=self.llm, settings=self.settings, should_stop=_should_stop)
+                result = build_card(job, llm=self.llm, settings=self.settings, should_stop=_should_stop,
+                                    sleep=self.stop_event.wait)
             except Exception as exc:  # noqa: BLE001 — 只记类别, 不记异常正文
                 logger.warning("[context] row=%s 构建异常(%s)", _id8(row_id), type(exc).__name__)
                 result = BuildResult(False, None, {}, {"internal": type(exc).__name__}, "internal")
         if hb.lost.is_set() or result.error_class == "lost_claim":
-            logger.warning("[context] row=%s 认领已被收回(deskcore 合并了新资料或心跳过期), 本单作废", _id8(row_id))
+            logger.warning("[context] row=%s 认领已被收回(行被退掉 / 改动 / 回收), 本单作废", _id8(row_id))
+            self._refund_if_requeued(row, token, attempts)
             return "superseded"
         return self._write_back(row, token, attempts, result, int((time.monotonic() - t0) * 1000))
+
+    def _refund_if_requeued(self, row: dict, token: str, attempts: int) -> None:
+        """行又回到了 pending、令牌还是这一单的(有人把 building 改回了 pending): 这一次认领不算数。"""
+        run = _run_of(row)
+        run["refunded"] = _refunds(row) + 1
+        try:
+            if self.store.refund(row["id"], token, attempts, run):
+                logger.info("[context] row=%s 被收回的这次认领已退还", _id8(row["id"]))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[context] row=%s 退还认领失败(%s)", _id8(row["id"]), type(exc).__name__)
 
     def _write_back(self, row: dict, token: str, attempts: int, result: BuildResult, ms: int) -> str:
         now = self.clock().isoformat()
         run = dict(result.run)
         run["attempt"] = attempts
+        refunded = _refunds(row)
         if result.ok:
             fields = {"status": "ready", "card": result.card, "review": result.review, "run": run,
                       "ready_at": now, "heartbeat_at": now, "error_class": None}
             outcome = "ready"
-        elif result.retryable and attempts < self.settings.max_attempts:
+        elif result.retryable and self._newer(row):
+            # 同项目已经有更新的一版(带着这一版的资料), 再整理这一版是白花钱; 放回 pending 还会撞唯一索引。
+            fields = {"status": "failed", "run": run, "error_class": "superseded", "heartbeat_at": now}
+            outcome = "failed"
+        elif result.retryable and (result.error_class == "stopping"
+                                   or attempts - refunded < self.settings.max_attempts):
+            if result.error_class == "stopping":
+                refunded += 1                       # 停机打断不算一次
             fields = {"status": "pending", "run": run, "error_class": result.error_class,
                       "heartbeat_at": now}
             outcome = "requeued"
@@ -214,20 +301,34 @@ class ContextRunner:
             if result.review:
                 fields["review"] = result.review
             outcome = "failed"
+        run["refunded"] = refunded
         try:
             won = self.store.finish(row["id"], token, fields)
         except Exception as exc:  # noqa: BLE001
-            logger.warning("[context] row=%s 写回失败(%s), 留给僵尸回收", _id8(row["id"]), type(exc).__name__)
-            return "lost"
+            if fields["status"] != "pending":
+                logger.warning("[context] row=%s 写回失败(%s), 留给僵尸回收", _id8(row["id"]), type(exc).__name__)
+                return "lost"
+            # 放回 pending 撞了「一个项目一行 pending」: 写作台刚开了新的一版。这一版就此作罢。
+            fields = {"status": "failed", "run": run, "error_class": "superseded", "heartbeat_at": now}
+            outcome = "failed"
+            try:
+                won = self.store.finish(row["id"], token, fields)
+            except Exception as exc2:  # noqa: BLE001
+                logger.warning("[context] row=%s 写回失败(%s), 留给僵尸回收", _id8(row["id"]),
+                               type(exc2).__name__)
+                return "lost"
         if not won:
             logger.warning("[context] row=%s 写回落空(认领已变), 本单作废", _id8(row["id"]))
+            self._refund_if_requeued(row, token, attempts)
             return "superseded"
         logger.info(
             "[context] row=%s proj=%s v=%s status=%s mode=%s class=%s calls=%s weighted=%s cost_usd=%.4f ms=%d",
             _id8(row["id"]), _id8(row.get("project_id")), row.get("version"), outcome,
-            run.get("mode", "-"), result.error_class or "-", run.get("llm_calls", 0),
+            run.get("mode", "-"), fields.get("error_class") or "-", run.get("llm_calls", 0),
             run.get("weighted_tokens", 0), float(run.get("cost_usd") or 0.0), ms,
         )
+        if fields.get("error_class") == "superseded":
+            logger.info("[context] row=%s 同项目已有更新的一版, 这一版不再整理", _id8(row["id"]))
         return outcome
 
     # ── 主循环 ──

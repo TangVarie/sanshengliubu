@@ -2,13 +2,15 @@
 
   CONTEXT_JOBS                 1 = worker 起背景卡认领线程; 其余(含不设) = 不起。默认关。
   CONTEXT_MONTHLY_JOB_CAP      每月(北京时间自然月)最多认领几次构建, 默认 40。
-                               计的是认领次数(attempts 之和), 不是成功张数 —— 钱按调用花。
-  CONTEXT_MAX_WEIGHTED_TOKENS  单次构建的加权 token 上限, 默认 150000。
-                               加权 = 输入 + 4.2 × 输出(主力 Kimi 档的输出/输入单价比)。
-                               按价目表这保证单次 ≤ 约 1 元。
+                               计的是认领次数(attempts 之和, 退还的那几次也算), 不是成功张数 —— 钱按调用花。
+  CONTEXT_MAX_WEIGHTED_TOKENS  单次构建的加权 token 上限, 默认 145000。
+                               加权 = 输入 + 4.2 × 输出(主力 Kimi 档的输出/输入单价比)。按价目表
+                               (Kimi 档 $0.95/M 输入, 汇率 7.2)145000 ≈ ¥0.99, 守住 owner 批的单次 ≤ ¥1;
+                               DeepSeek 岗位更便宜。每一次请求都计入(重试的、超时按最坏情况估的)。
   CONTEXT_POLL_SECONDS         认领线程的轮询间隔, 默认 30。
   CONTEXT_STALE_MINUTES        building 行心跳停多久算僵尸, 默认 20。
-  CONTEXT_MAX_ATTEMPTS         每行最多认领几次, 默认 2。
+  CONTEXT_MAX_ATTEMPTS         每行最多认领几次, 默认 2。worker 停机打断的、认领被收回的那几次退还, 不算
+                               (退还记在 run.refunded; 连退还在内最多 CONTEXT_MAX_ATTEMPTS + 2 次, 防死循环)。
   CONTEXT_DEBOUNCE_SECONDS     pending 行要静置多久才认领(多段粘贴合并), 默认 90。
   CONTEXT_CALL_TIMEOUT_SECONDS 单次模型请求超时, 默认 420(墙钟硬上限再加 60)。
   CONTEXT_KIMI_THINKING        disabled(默认)= 对 Kimi 显式发 thinking={"type":"disabled"};
@@ -50,7 +52,7 @@ def _env_float(name: str, default: float, *, minimum: float = 0.0) -> float:
 class Settings:
     jobs_enabled: bool = False
     monthly_job_cap: int = 40
-    max_weighted_tokens: int = 150_000
+    max_weighted_tokens: int = 145_000
     poll_seconds: int = 30
     stale_minutes: int = 20
     max_attempts: int = 2
@@ -80,7 +82,7 @@ def load() -> Settings:
     return Settings(
         jobs_enabled=(os.environ.get("CONTEXT_JOBS") or "").strip() == "1",
         monthly_job_cap=_env_int("CONTEXT_MONTHLY_JOB_CAP", 40),
-        max_weighted_tokens=_env_int("CONTEXT_MAX_WEIGHTED_TOKENS", 150_000, minimum=1),
+        max_weighted_tokens=_env_int("CONTEXT_MAX_WEIGHTED_TOKENS", 145_000, minimum=1),
         poll_seconds=_env_int("CONTEXT_POLL_SECONDS", 30, minimum=1),
         stale_minutes=_env_int("CONTEXT_STALE_MINUTES", 20, minimum=1),
         max_attempts=_env_int("CONTEXT_MAX_ATTEMPTS", 2, minimum=1),

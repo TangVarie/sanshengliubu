@@ -40,9 +40,11 @@
 
 ## 硬契约
 
-- `verdict` 只能是 `approve` 或 `revise`。
-- `revise` 时 `issues` 里至少要有一条 `hard`;只有 `soft` 问题时给 `approve`,`soft` 问题照样列在 `issues` 里。
+- `verdict` 只能是 `approve` 或 `revise`(别的写法会被当成坏输出重新调你一次)。
+- `severity` 只能是 `hard` 或 `soft`;写别的一律按 `hard` 处理。
+- `revise` 时 `issues` 里至少要有一条 `hard`;只有 `soft` 问题时给 `approve`,`soft` 问题照样列在 `issues` 里。列了 `hard` 就会修订,不管 verdict 写的是什么。
 - `approve` 且没有问题时,`issues` 是空数组。
+- `path` 照上面的写法写;写不成路径的那一条会被忽略。
 
 ## 输出格式
 

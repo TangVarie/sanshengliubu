@@ -10,11 +10,19 @@ Accept-Profile —— 在主线程还在读写 public.pipeline_runs 时, 那等�
   id, project_id, version, status(pending|building|ready|failed|retired),
   materials, parts(jsonb), direction, materials_sha, card(jsonb), review(jsonb),
   run(jsonb), attempts, claimed_at, heartbeat_at, error_class, created_at, ready_at
-可选列(有就用, 没有不报错): not_before / updated_at(多段粘贴的防抖)、hints(jsonb,
-deskcore 入队时算好的品类线索 {"tv": 品类, "basis": "map"|"brand"})。
+可选列(启动时探测, 有就用, 没有不报错): claimable_at(024 有: 最后一段进来 + 90 秒)、
+not_before / updated_at(防抖的旧写法)、hints(jsonb, 品类线索 {"tv": 品类, "basis": "map"|"brand"};
+024 还没有这一列 —— 没有它, 品类的「品牌表」这一档就拿不到, 见 docs/context-card.md)。
+
+024 的两条部分唯一索引: 一个项目最多一行 pending、最多一行 building。写作台**从不碰** building 行:
+整理中又贴来一段, 它开新的一版(version+1, pending, 带上旧版的资料)。所以本仓:
+  · 同项目还有 building 行时不认领它的 pending 行(否则撞「一行 building」的索引);
+  · 僵尸回收 / 可重试的失败, 只有在**没有更新的一版**时才放回 pending, 有就标 failed(superseded)——
+    放回 pending 会撞「一行 pending」的索引, 而且新的一版已经带着这些资料;
+  · 每一行的回收 / 认领各自 try, 一行出错不挡别的项目。
 
 认领令牌 = 本次写进去的 claimed_at。心跳与写回都带「status=building 且 claimed_at=令牌」
-条件: deskcore 往 building 行合并新资料时把它改回 pending, 这一单的写回就落空(superseded)。
+条件: 行被退掉(retired)、被人手动改了、或被别的 worker 回收再认领, 这一单的写回就落空(superseded)。
 """
 
 from __future__ import annotations
@@ -29,8 +37,9 @@ from typing import Any
 logger = logging.getLogger("context_card.store")
 
 TABLE = "project_context"
-_BASE_COLS = "id,project_id,version,status,attempts,created_at"
-_OPTIONAL_COLS = ("not_before", "updated_at")
+_BASE_COLS = "id,project_id,version,status,attempts,created_at,run"
+_OPTIONAL_COLS = ("claimable_at", "not_before", "updated_at")
+_OPEN_OR_DONE = ["pending", "building", "ready"]
 _BRANDS_TTL_SECONDS = 600
 
 
@@ -143,6 +152,29 @@ class ContextStore:
                 .execute())
         return bool(resp.data)
 
+    def building_projects(self) -> set[str]:
+        """有 building 行的项目(这些项目的 pending 行先不认领)。"""
+        rows = (self.aw.table(TABLE).select("project_id").eq("status", "building")
+                .limit(200).execute()).data or []
+        return {str(r.get("project_id")) for r in rows if r.get("project_id")}
+
+    def newer_version_exists(self, project_id: Any, version: Any) -> bool:
+        """同项目有没有比 version 更新的一版(攒着的 / 整理中的 / 整理好的)。有就说明这一版的资料已经带进新版了。"""
+        try:
+            v = int(version)
+        except (TypeError, ValueError):
+            return False
+        rows = (self.aw.table(TABLE).select("id").eq("project_id", project_id).gt("version", v)
+                .in_("status", _OPEN_OR_DONE).limit(1).execute()).data or []
+        return bool(rows)
+
+    def refund(self, row_id: str, token: str, attempts_seen: int, run: dict) -> bool:
+        """认领被收回、行又回到 pending(令牌还是这一单的)时退还这一次认领: run.refunded + 1。"""
+        resp = (self.aw.table(TABLE).update({"run": run})
+                .eq("id", row_id).eq("status", "pending").eq("claimed_at", token)
+                .eq("attempts", int(attempts_seen)).execute())
+        return bool(resp.data)
+
     def fail_pending(self, row_id: str, attempts_seen: int, error_class: str) -> bool:
         resp = (self.aw.table(TABLE).update({"status": "failed", "error_class": error_class})
                 .eq("id", row_id).eq("status", "pending").eq("attempts", int(attempts_seen))
@@ -165,7 +197,7 @@ class ContextStore:
 
     # ── 僵尸 ──
     def list_stale(self, cutoff_iso: str, limit: int = 20) -> list[dict]:
-        cols = "id,project_id,attempts,heartbeat_at,claimed_at"
+        cols = "id,project_id,version,attempts,heartbeat_at,claimed_at,run"
         rows = list((self.aw.table(TABLE).select(cols).eq("status", "building")
                      .lt("heartbeat_at", cutoff_iso).limit(limit).execute()).data or [])
         rows += list((self.aw.table(TABLE).select(cols).eq("status", "building")

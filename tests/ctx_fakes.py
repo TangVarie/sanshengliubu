@@ -4,7 +4,9 @@
   · 每次 execute() 在一把锁下完成「过滤 + 更新」—— 和 PostgREST 一条 UPDATE 语句一样原子,
     所以 CAS 认领只会有一个赢家;
   · 时间戳比较按时间而不是按字符串;
-  · 每次写都记 (schema, table, op), 测试据此断言「只写 autowriter, 从不写 public」。
+  · 每次写都记 (schema, table, op), 测试据此断言「只写 autowriter, 从不写 public」;
+  · unique_open=True 时照写作台迁移 024 的两条部分唯一索引(一个项目最多一行 pending、最多一行 building)
+    拒绝违反的 UPDATE / INSERT, 抛的异常文字和 PostgREST 的 23505 一样。
 """
 
 from __future__ import annotations
@@ -71,6 +73,10 @@ class _Query:
         self.filters.append(lambda r: r.get(k) is not None and _cmp(r.get(k), v) < 0)
         return self
 
+    def gt(self, k, v):
+        self.filters.append(lambda r: r.get(k) is not None and _cmp(r.get(k), v) > 0)
+        return self
+
     def gte(self, k, v):
         self.filters.append(lambda r: r.get(k) is not None and _cmp(r.get(k), v) >= 0)
         return self
@@ -113,6 +119,7 @@ class FakeDB:
         self.missing_cols: set[str] = set()
         self.lock = threading.Lock()
         self.on_update = None   # 可选回调: (query, rows_matched) → None
+        self.unique_open = False
 
     def client(self, schema: str) -> FakeClient:
         return FakeClient(self, schema)
@@ -136,6 +143,8 @@ class FakeDB:
                 rows.extend(copy.deepcopy(items))
                 return _Resp(copy.deepcopy(items))
             hit = [r for r in rows if all(f(r) for f in q.filters)]
+            if self.unique_open and q.table == "project_context":
+                self._check_unique(q, rows, hit)
             if q._order:
                 hit.sort(key=lambda r: str(r.get(q._order) or ""))
             if q.op == "update":
@@ -158,6 +167,19 @@ class FakeDB:
         if self.on_update:
             self.on_update(q, out)
         return _Resp(out)
+
+
+    @staticmethod
+    def _check_unique(q: "_Query", rows: list[dict], hit: list[dict]) -> None:
+        if q.op == "update":
+            status = (q.payload or {}).get("status")
+            if status not in ("pending", "building"):
+                return
+            for h in hit[:q._limit] if q._limit is not None else hit:
+                if any(o is not h and o.get("project_id") == h.get("project_id") and o.get("status") == status
+                       for o in rows):
+                    raise RuntimeError("{'code': '23505', 'message': 'duplicate key value violates unique "
+                                       f"constraint \"project_context_one_{status}\"'}}")
 
 
 class FakeLLM:

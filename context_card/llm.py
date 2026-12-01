@@ -5,7 +5,9 @@ KIMI_ASSIST_TIMEOUT_SECONDS(120s, 给页面上等着的人用), 也没法传 thi
 背景卡是后台任务, 中书一次要吐几千 token, 而且要显式关 thinking。所以这里只把
 同一套积木重新拼一遍:
   · 路由     pipeline.agents.get_client_for_model(同一份 vendor 路由, 不复制 base_url)
-  · 重试     pipeline.llm_retry.call_with_retry(只重试瞬时错误, 欠费不重试)
+  · 瞬时错误 pipeline.llm_retry._is_transient 的指纹(欠费不算瞬时); 但**不用** call_with_retry:
+             它重试时把报错正文前 200 字打进日志, 而且重试的那几次不进账本。这里一次 complete() 只发一次
+             请求, 重试由 stages 来做 —— 每一次都单独记账(超时按最坏情况扣预算), 日志只有类别。
   · 墙钟上限 与 kimi_client 相同的 ThreadPoolExecutor 硬上限
   · JSON     由 stages 用 kimi_client._extract_json 解析, 从不修补截断
 
@@ -44,13 +46,15 @@ FAILURE_CLASSES = (
 
 
 class LLMError(RuntimeError):
-    """模型调用失败。str() 只有类别码。"""
+    """模型调用失败。str() 只有类别码。transient=True: 同一家过一会儿再试可能就好(超时 / 5xx / 限流)。"""
 
-    def __init__(self, cls: str, *, status: int | None = None, exc_type: str = ""):
+    def __init__(self, cls: str, *, status: int | None = None, exc_type: str = "",
+                 transient: bool | None = None):
         super().__init__(cls)
         self.cls = cls if cls in FAILURE_CLASSES else "vendor_error"
         self.status = status
         self.exc_type = exc_type
+        self.transient = (self.cls == "timeout") if transient is None else bool(transient)
 
 
 class LLMClient(Protocol):
@@ -59,8 +63,13 @@ class LLMClient(Protocol):
         """返回 {"text", "input_tokens", "output_tokens", "stop_reason"}; 失败抛 LLMError。"""
 
 
+_TRANSIENT_STATUS = frozenset({408, 409, 425, 429, 500, 502, 503, 504, 529})
+
+
 def classify(exc: BaseException) -> LLMError:
-    """把任意异常归成一个类别。只看状态码、异常类型和报错里的固定指纹。"""
+    """把任意异常归成一个类别。只看状态码、异常类型和报错里的固定指纹; 报错正文只拿来比对, 不往外传。"""
+    from pipeline.llm_retry import _is_transient
+
     if isinstance(exc, LLMError):
         return exc
     msg = mask_secrets(str(exc)).lower()
@@ -73,10 +82,11 @@ def classify(exc: BaseException) -> LLMError:
     if status in (401, 403) or name in ("AuthenticationError", "PermissionDeniedError"):
         return LLMError("auth", status=status, exc_type=name)
     if isinstance(exc, TimeoutError) or "timeout" in name.lower() or "timed out" in msg:
-        return LLMError("timeout", status=status, exc_type=name)
+        return LLMError("timeout", status=status, exc_type=name, transient=True)
     if status == 400:
         return LLMError("bad_request", status=status, exc_type=name)
-    return LLMError("vendor_error", status=status, exc_type=name)
+    transient = status in _TRANSIENT_STATUS or "connection" in name.lower() or _is_transient(exc)
+    return LLMError("vendor_error", status=status, exc_type=name, transient=transient)
 
 
 def _thinking_rejected(exc: BaseException) -> bool:
@@ -84,7 +94,8 @@ def _thinking_rejected(exc: BaseException) -> bool:
 
 
 class VendorLLM:
-    """真实调用。按模型名走 Kimi / DeepSeek 的 anthropic-compat 端点。"""
+    """真实调用。按模型名走 Kimi / DeepSeek 的 anthropic-compat 端点。一次 complete() = 一次请求
+    (只有「端点不认 thinking 参数」的 400 会不带这个参数再发一次, 400 不计费); 不在这里重试。"""
 
     def __init__(self, *, timeout_seconds: float, kimi_thinking: str = "disabled"):
         self.timeout = float(timeout_seconds)
@@ -93,7 +104,6 @@ class VendorLLM:
     def complete(self, *, stage: str, model: str, system: str, user: str,
                  max_tokens: int) -> dict[str, Any]:
         from pipeline.agents import _model_vendor, get_client_for_model
-        from pipeline.llm_retry import call_with_retry
 
         try:
             client = get_client_for_model(model)
@@ -128,19 +138,14 @@ class VendorLLM:
             finally:
                 pool.shutdown(wait=False)
 
-        def _call(with_thinking: bool):
-            return call_with_retry(_with_deadline, with_thinking, max_attempts=3,
-                                   initial_wait=2.0, max_wait=30.0,
-                                   operation=f"context_card:{stage}")
-
         try:
             try:
-                resp = _call(send_thinking)
+                resp = _with_deadline(send_thinking)
             except Exception as exc:  # noqa: BLE001
                 if send_thinking and _thinking_rejected(exc):
                     _THINKING_REJECTED.set()
                     logger.warning("[context] Kimi 端点不认 thinking=disabled, 本进程改为不发该字段")
-                    resp = _call(False)
+                    resp = _with_deadline(False)
                 else:
                     raise
         except Exception as exc:  # noqa: BLE001
