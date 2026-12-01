@@ -13,6 +13,14 @@
 attempts 是认领次数(月度上限按它算, 从严)。「最多认领几次」扣掉退还的: worker 停机打断(stopping)、
 认领被收回后行又回到 pending 的那几次记在 run.refunded, 不算; 连退还在内最多 max_attempts + 2 次。
 
+花费按**行**累计: 每次认领的账本从 run 里记的累计值(之前几次认领花掉的)往上记, 加权上限管整行;
+心跳顺带把到目前为止的 run 写回去, 进程被强杀也不丢账。
+
+停机(worker 收到 SIGTERM, stop_event 置位): 心跳线程看到后等 STOP_GRACE_SECONDS(这一单可能马上就写回了),
+还没写回就自己把行 CAS 回 pending(stopping, 这次认领退还; 同项目已有更新的一版就 failed(superseded)),
+不等还卡在模型请求里的那个线程 —— 进程马上要退出了。``idle`` 事件告诉 worker 主循环「手上没有认领的行」,
+worker 等它(有上限)再退出。
+
 日志只有: 8 位 id 前缀、版本号、状态、模式、调用次数、加权 token、成本、耗时、失败类别、计数。
 """
 
@@ -26,7 +34,7 @@ from typing import Any, Callable
 
 from context_card import checks
 from context_card.settings import Settings, load
-from context_card.stages import BuildResult, JobInput, build_card
+from context_card.stages import BuildResult, JobInput, Ledger, build_card, prior_spend
 from context_card.store import ContextStore, month_start_iso, parse_ts
 
 logger = logging.getLogger("context_card")
@@ -34,6 +42,8 @@ logger = logging.getLogger("context_card")
 HEARTBEAT_SECONDS = 60
 # 退还之外的硬上限: attempts(含退还的)到 max_attempts + REFUND_SLACK 就不再认领, 防一行反复被打断。
 REFUND_SLACK = 2
+# 停机时心跳线程先等这么久(这一单也许马上就写回了), 还没写回就自己把行交回去。
+STOP_GRACE_SECONDS = 3.0
 
 
 def _id8(v: Any) -> str:
@@ -57,19 +67,43 @@ def _refunds(row: dict) -> int:
 
 
 class _Heartbeat:
-    def __init__(self, store: ContextStore, row_id: str, token: str, interval: float):
+    """心跳线程: 每 interval 秒带令牌跳一次(顺带写 snapshot() 给的 run); 跳不上 = 认领被收回(lost)。
+    stop_event 置位(worker 停机)时等 grace 秒, 这一单还没写回就调 on_stop() 把行交回去, released 记交回的状态。"""
+
+    def __init__(self, store: ContextStore, row_id: str, token: str, interval: float, *,
+                 stop_event: threading.Event | None = None, on_stop: Callable[[], str | None] | None = None,
+                 snapshot: Callable[[], dict] | None = None, grace: float | None = None):
         self.store = store
         self.row_id = row_id
         self.token = token
         self.interval = interval
+        self.stop_event = stop_event
+        self.on_stop = on_stop
+        self.snapshot = snapshot
+        self.grace = STOP_GRACE_SECONDS if grace is None else grace
         self.lost = threading.Event()
+        self.released: str | None = None
         self._stop = threading.Event()
         self._t = threading.Thread(target=self._loop, name="context-card-hb", daemon=True)
 
     def _loop(self) -> None:
-        while not self._stop.wait(self.interval):
+        step = min(self.interval, 0.5)
+        last = time.monotonic()
+        while not self._stop.wait(step):
+            if self.stop_event is not None and self.stop_event.is_set() and self.on_stop is not None:
+                if self._stop.wait(self.grace):
+                    return                                  # 宽限期里这一单自己写回了
+                try:
+                    self.released = self.on_stop()
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("[context] 停机交回失败(%s), 留给僵尸回收", type(exc).__name__)
+                return
+            if time.monotonic() - last < self.interval:
+                continue
+            last = time.monotonic()
             try:
-                if not self.store.heartbeat(self.row_id, self.token):
+                run = self.snapshot() if self.snapshot is not None else None
+                if not self.store.heartbeat(self.row_id, self.token, run=run):
                     self.lost.set()
                     return
             except Exception as exc:  # noqa: BLE001 — 网络抖一下不算丢单, 下轮再跳
@@ -88,7 +122,8 @@ class ContextRunner:
     def __init__(self, store: ContextStore, llm: Any, settings: Settings, *,
                  stop_event: threading.Event | None = None,
                  clock: Callable[[], datetime] = _utcnow,
-                 heartbeat_seconds: float = HEARTBEAT_SECONDS):
+                 heartbeat_seconds: float = HEARTBEAT_SECONDS,
+                 idle: threading.Event | None = None):
         self.store = store
         self.llm = llm
         self.settings = settings
@@ -97,6 +132,10 @@ class ContextRunner:
         self.heartbeat_seconds = heartbeat_seconds
         self.table_ok = False
         self._cap_logged: tuple[str, int] | None = None
+        # 手上没有认领的行(worker 停机时等它)。认领之前先清掉、再看 stop_event, 和 worker「先置 stop、再看 idle」
+        # 的顺序配成对: 两边总有一边看得见另一边。
+        self.idle = idle or threading.Event()
+        self.idle.set()
 
     # ── 启动 ──
     def startup_probe(self) -> dict:
@@ -141,13 +180,22 @@ class ContextRunner:
                 continue
             attempts = int(row.get("attempts") or 0)
             token = self.clock().isoformat()
+            self.idle.clear()
+            if self.stop_event.is_set():
+                self.idle.set()
+                return "idle"
             try:
-                claimed = self.store.try_claim(row["id"], attempts, token)
+                claimed = self.store.try_claim(row["id"], attempts, token, now_iso=token)
             except Exception as exc:  # noqa: BLE001 — 一行认领出错不挡别的项目
                 logger.warning("[context] row=%s 认领失败(%s), 跳过", _id8(row["id"]), type(exc).__name__)
+                self.idle.set()
                 continue
             if claimed:
-                return self.run_job(row["id"], token, attempts + 1)
+                try:
+                    return self.run_job(row["id"], token, attempts + 1)
+                finally:
+                    self.idle.set()
+            self.idle.set()
         return "idle"
 
     def _attempts_left(self, row: dict) -> bool:
@@ -245,7 +293,17 @@ class ContextRunner:
             return "lost"
         if not row:
             return "lost"
-        with _Heartbeat(self.store, row_id, token, self.heartbeat_seconds) as hb:
+        # 账本从这一行之前几次认领花掉的往上记: 加权上限管整行, 不是每次认领各有一份。
+        ledger = Ledger(self.settings.max_weighted_tokens, prior=prior_spend(row.get("run")))
+        refunded = _refunds(row)
+
+        def _snapshot(extra_refund: int = 0) -> dict:
+            return ledger.as_run(attempt=attempts, refunded=refunded + extra_refund)
+
+        hb = _Heartbeat(self.store, row_id, token, self.heartbeat_seconds, stop_event=self.stop_event,
+                        snapshot=_snapshot,
+                        on_stop=lambda: self._release_on_stop(row, token, _snapshot(1)))
+        with hb:
             def _should_stop() -> str | None:
                 if hb.lost.is_set():
                     return "lost_claim"
@@ -255,19 +313,44 @@ class ContextRunner:
             try:
                 job = self._job_input(row)
                 result = build_card(job, llm=self.llm, settings=self.settings, should_stop=_should_stop,
-                                    sleep=self.stop_event.wait)
+                                    sleep=self.stop_event.wait, ledger=ledger)
             except Exception as exc:  # noqa: BLE001 — 只记类别, 不记异常正文
                 logger.warning("[context] row=%s 构建异常(%s)", _id8(row_id), type(exc).__name__)
-                result = BuildResult(False, None, {}, {"internal": type(exc).__name__}, "internal")
+                result = BuildResult(False, None, {}, ledger.as_run(internal=type(exc).__name__), "internal")
+        if hb.released:
+            # 停机时心跳线程已经把行交回去了(pending(stopping) 或 failed(superseded)), 这一单的结果作废。
+            logger.info("[context] row=%s 停机, 已交回为 %s", _id8(row_id), hb.released)
+            return "requeued" if hb.released == "pending" else "failed"
         if hb.lost.is_set() or result.error_class == "lost_claim":
             logger.warning("[context] row=%s 认领已被收回(行被退掉 / 改动 / 回收), 本单作废", _id8(row_id))
-            self._refund_if_requeued(row, token, attempts)
+            self._refund_if_requeued(row, token, attempts, result.run)
             return "superseded"
         return self._write_back(row, token, attempts, result, int((time.monotonic() - t0) * 1000))
 
-    def _refund_if_requeued(self, row: dict, token: str, attempts: int) -> None:
-        """行又回到了 pending、令牌还是这一单的(有人把 building 改回了 pending): 这一次认领不算数。"""
-        run = _run_of(row)
+    def _release_on_stop(self, row: dict, token: str, run: dict) -> str | None:
+        """worker 停机、这一单还卡在模型请求里: 把行交回去(带令牌的 CAS)。没有更新的一版 → pending(stopping),
+        这一次认领退还(run.refunded + 1); 有 → failed(superseded); 放回 pending 撞了唯一索引 → failed(superseded)。
+        回交回去的状态; CAS 落空(这一单刚好自己写回了)回 None。"""
+        now = self.clock().isoformat()
+        fields = ({"status": "failed", "run": run, "error_class": "superseded", "heartbeat_at": now}
+                  if self._newer(row) else
+                  {"status": "pending", "run": run, "error_class": "stopping", "heartbeat_at": now})
+        try:
+            won = self.store.finish(row["id"], token, fields)
+        except Exception:
+            if fields["status"] != "pending":
+                raise
+            fields = {"status": "failed", "run": run, "error_class": "superseded", "heartbeat_at": now}
+            won = self.store.finish(row["id"], token, fields)
+        if not won:
+            return None
+        self.idle.set()
+        return str(fields["status"])
+
+    def _refund_if_requeued(self, row: dict, token: str, attempts: int, run: dict | None = None) -> None:
+        """行又回到了 pending、令牌还是这一单的(有人把 building 改回了 pending): 这一次认领不算数。
+        run 带上这一单的花费(累计值), 下一次认领从它往上记。"""
+        run = dict(run) if isinstance(run, dict) and run else _run_of(row)
         run["refunded"] = _refunds(row) + 1
         try:
             if self.store.refund(row["id"], token, attempts, run):
@@ -319,7 +402,7 @@ class ContextRunner:
                 return "lost"
         if not won:
             logger.warning("[context] row=%s 写回落空(认领已变), 本单作废", _id8(row["id"]))
-            self._refund_if_requeued(row, token, attempts)
+            self._refund_if_requeued(row, token, attempts, run)
             return "superseded"
         logger.info(
             "[context] row=%s proj=%s v=%s status=%s mode=%s class=%s calls=%s weighted=%s cost_usd=%.4f ms=%d",
@@ -362,11 +445,15 @@ def start_context_thread(
     store_factory: Callable[[], ContextStore] | None = None,
     llm: Any = None,
 ) -> threading.Thread | None:
-    """CONTEXT_JOBS=1 才起线程; 否则什么都不做, 返回 None。线程是 daemon, 不拖住停机。"""
+    """CONTEXT_JOBS=1 才起线程; 否则什么都不做, 返回 None。线程是 daemon; worker 停机时按线程上的
+    ``context_idle`` 事件等它交回手上的行(有上限), 见 worker/__main__.py。"""
     settings = settings or load()
     if not settings.jobs_enabled:
         logger.info("[context] CONTEXT_JOBS 未开(默认关), 背景卡线程不起")
         return None
+
+    idle = threading.Event()
+    idle.set()
 
     def _make_store() -> ContextStore:
         from context_card.store import make_clients
@@ -384,7 +471,7 @@ def start_context_thread(
             from context_card.llm import VendorLLM
             client = VendorLLM(timeout_seconds=settings.call_timeout_seconds,
                                kimi_thinking=settings.kimi_thinking)
-        runner = ContextRunner(store, client, settings, stop_event=stop_event)
+        runner = ContextRunner(store, client, settings, stop_event=stop_event, idle=idle)
         try:
             runner.startup_probe()
         except Exception as exc:  # noqa: BLE001
@@ -392,5 +479,7 @@ def start_context_thread(
         runner.run_forever()
 
     t = threading.Thread(target=_main, name="context-card", daemon=True)
+    # worker 停机时等「手上没有认领的行」(或线程退出), 见 worker/__main__.py。线程起来、runner 建好之前也算空闲。
+    t.context_idle = idle  # type: ignore[attr-defined]
     t.start()
     return t

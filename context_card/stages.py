@@ -11,8 +11,9 @@
   content_filter 两家都拒
   balance / auth / not_configured   要人处理的账户问题
   timeout / vendor_error / bad_request   调用失败(前两种可再认领一次)
-  budget         加权 token 超上限, 立即停, 不再发任何调用
-  invalid_card   修订后的卡仍不过校验(含写作台 deskcore/context.py 的契约) —— 不合格的卡永远不落 ready
+  budget         加权 token 超上限(整行累计, 含之前几次认领), 立即停, 不再发任何调用
+  invalid_card   修订后的卡仍不过校验(最后一道是写作台 deskcore/context.py 的 validate 本身, 带这一版的资料原文)
+                 —— 不合格的卡永远不落 ready
   lost_claim     认领被别人收回(心跳失败 / 行被退掉或被人改了)
   stopping       worker 正在停机(放回 pending, 这一次认领退还)
   (runner 写回时另有 superseded: 同项目已经有更新的一版, 这一版不再整理; stale / attempts: 僵尸回收与次数用完)
@@ -21,6 +22,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 from collections import Counter
 from dataclasses import dataclass, field
@@ -88,15 +90,41 @@ class BuildResult:
         return (not self.ok) and self.error_class in RETRYABLE
 
 
-class Ledger:
-    """逐岗位记账: 模型、token、耗时、成本。只有数, 没有文字。"""
+def prior_spend(run: Any) -> dict:
+    """行上 run jsonb 记的、这一行之前几次认领已经花掉的(累计值): {"weighted", "cost_usd", "calls"}。"""
+    run = run if isinstance(run, dict) else {}
 
-    def __init__(self, cap: int):
+    def _num(key: str, cast: Callable[[Any], Any]) -> Any:
+        try:
+            return max(cast(0), cast(run.get(key) or 0))
+        except (TypeError, ValueError):
+            return cast(0)
+    return {"weighted": _num("weighted_tokens", int), "cost_usd": _num("cost_usd", float),
+            "calls": _num("llm_calls", int)}
+
+
+class Ledger:
+    """逐岗位记账: 模型、token、耗时、成本。只有数, 没有文字。
+
+    加权上限管的是**一行**(这一版资料)的全部认领, 不是一次认领: ``prior`` 是这一行之前几次认领已经花掉的
+    (行上 run 里的累计值), 从它往上记。写回的 weighted_tokens / cost_usd / llm_calls 都是累计值,
+    prior_* 是之前的那部分, stages 只列这一次认领的请求。
+
+    心跳线程和停机交回时会从另一个线程读 as_run(), 所以读写都在锁里; 正在路上的那个请求(发出去了还没回来)
+    在 as_run() 里按最坏情况(输入估算 + 输出上限)算进去、标 in_flight —— 进程这时被杀, 厂商照样可能计费。"""
+
+    def __init__(self, cap: int, *, prior: dict | None = None):
+        p = prior or {}
+        self._lock = threading.RLock()
+        self._inflight: dict | None = None
         self.cap = int(cap)
         self.stages: list[dict] = []
-        self.weighted = 0
-        self.cost_usd = 0.0
-        self.calls = 0
+        self.prior_weighted = int(p.get("weighted") or 0)
+        self.prior_cost_usd = float(p.get("cost_usd") or 0.0)
+        self.prior_calls = int(p.get("calls") or 0)
+        self.weighted = self.prior_weighted
+        self.cost_usd = self.prior_cost_usd
+        self.calls = self.prior_calls
 
     def preflight(self, est_input: int, max_tokens: int) -> int:
         room = self.cap - self.weighted - est_input
@@ -105,36 +133,61 @@ class Ledger:
             raise BudgetExceeded()
         return allowed
 
-    def record(self, *, stage: str, model: str, input_tokens: int = 0, output_tokens: int = 0,
-               ms: int = 0, ok: bool = True, cls: str | None = None, estimated: bool = False) -> None:
-        """记一次请求。estimated=True: 没拿到用量(客户端超时), 按发出去的输入估算 + 输出上限计 —— 厂商可能照样计费,
-        预算按最坏情况扣, 加权上限才是硬上限。"""
+    @staticmethod
+    def _row(stage: str, model: str, input_tokens: int, output_tokens: int, ms: int, ok: bool,
+             cls: str | None, estimated: bool) -> tuple[dict, float]:
         from pipeline.agents.kimi_client import _estimate_cost_usd
 
         cost = _estimate_cost_usd(input_tokens, output_tokens, model) if (input_tokens or output_tokens) else 0.0
-        self.calls += 1
-        self.weighted += int(input_tokens + OUTPUT_WEIGHT * output_tokens)
-        self.cost_usd += cost
-        self.stages.append({
-            "stage": stage, "model": model, "in": int(input_tokens), "out": int(output_tokens),
-            "ms": int(ms), "cost_usd": round(cost, 6), "ok": bool(ok), "class": cls, "est": bool(estimated),
-        })
+        return {"stage": stage, "model": model, "in": int(input_tokens), "out": int(output_tokens),
+                "ms": int(ms), "cost_usd": round(cost, 6), "ok": bool(ok), "class": cls, "est": bool(estimated)}, cost
+
+    def begin(self, *, stage: str, model: str, est_input: int, max_tokens: int) -> None:
+        """一个请求发出去了(还没回来)。"""
+        with self._lock:
+            self._inflight = {"stage": stage, "model": model, "in": int(est_input), "out": int(max_tokens),
+                              "t0": time.monotonic()}
+
+    def record(self, *, stage: str, model: str, input_tokens: int = 0, output_tokens: int = 0,
+               ms: int = 0, ok: bool = True, cls: str | None = None, estimated: bool = False) -> None:
+        """记一次请求(回来了的)。estimated=True: 没拿到用量(客户端超时), 按发出去的输入估算 + 输出上限计 ——
+        厂商可能照样计费, 预算按最坏情况扣, 加权上限才是硬上限。"""
+        row, cost = self._row(stage, model, input_tokens, output_tokens, ms, ok, cls, estimated)
+        with self._lock:
+            self._inflight = None
+            self.calls += 1
+            self.weighted += int(input_tokens + OUTPUT_WEIGHT * output_tokens)
+            self.cost_usd += cost
+            self.stages.append(row)
 
     def mark_last(self, cls: str) -> None:
-        if self.stages:
-            self.stages[-1]["ok"] = False
-            self.stages[-1]["class"] = cls
+        with self._lock:
+            if self.stages:
+                self.stages[-1]["ok"] = False
+                self.stages[-1]["class"] = cls
 
     def over(self) -> bool:
         return self.weighted > self.cap
 
     def as_run(self, **extra: Any) -> dict:
+        with self._lock:
+            stages = [dict(x) for x in self.stages]
+            calls, weighted, cost = self.calls, self.weighted, self.cost_usd
+            f = dict(self._inflight) if self._inflight else None
+        if f:
+            row, c = self._row(f["stage"], f["model"], f["in"], f["out"],
+                               int((time.monotonic() - f["t0"]) * 1000), False, "in_flight", True)
+            stages.append(row)
+            calls, weighted, cost = calls + 1, weighted + int(f["in"] + OUTPUT_WEIGHT * f["out"]), cost + c
         out = {
-            "stages": self.stages,
-            "llm_calls": self.calls,
-            "weighted_tokens": self.weighted,
+            "stages": stages,
+            "llm_calls": calls,
+            "weighted_tokens": weighted,
             "max_weighted_tokens": self.cap,
-            "cost_usd": round(self.cost_usd, 6),
+            "cost_usd": round(cost, 6),
+            "prior_calls": self.prior_calls,
+            "prior_weighted": self.prior_weighted,
+            "prior_cost_usd": round(self.prior_cost_usd, 6),
         }
         out.update(extra)
         return out
@@ -225,6 +278,7 @@ class _Caller:
                 raise StageFailed(stop)
             max_tokens = self.ledger.preflight(est_in, self.settings.stage_max_tokens[stage])
             t0 = time.monotonic()
+            self.ledger.begin(stage=stage, model=model, est_input=est_in, max_tokens=max_tokens)
             try:
                 r = self.llm.complete(stage=stage, model=model, system=system, user=user,
                                       max_tokens=max_tokens)
@@ -527,9 +581,10 @@ def _merge_counts(*dicts: dict) -> dict:
 # ── 主流程 ────────────────────────────────────────────────────────────
 def build_card(job: JobInput, *, llm: LLMClient, settings: Settings,
                should_stop: Callable[[], str | None] = lambda: None,
-               sleep: Callable[[float], Any] = time.sleep) -> BuildResult:
+               sleep: Callable[[float], Any] = time.sleep, ledger: Ledger | None = None) -> BuildResult:
+    """``ledger``: runner 传进来的账本(从这一行之前花掉的往上记, 心跳和停机时读它); 不传就从 0 记。"""
     t_start = time.monotonic()
-    ledger = Ledger(settings.max_weighted_tokens)
+    ledger = ledger if ledger is not None else Ledger(settings.max_weighted_tokens)
     caller = _Caller(llm, settings, ledger, should_stop, sleep)
     prep = stage0(job)
     sha = job.materials_sha or checks.sha_full("\n\n".join(prep.parts))
@@ -559,7 +614,7 @@ def build_card(job: JobInput, *, llm: LLMClient, settings: Settings,
         card["review"] = {"verdict": "thin", "rounds": 0, "dropped": {}, "unresolved": []}
         run_extra["mode"] = "thin"
         errs = checks.validate_card(card, baseline_refs=[b["ref"] for b in checks.baseline_must(baseline)],
-                                    mode="thin")
+                                    mode="thin", materials=job.materials)
         if errs:
             return _fail("invalid_card", invalid=errs)
         run = ledger.as_run(**run_extra, ms=int((time.monotonic() - t_start) * 1000),
@@ -581,8 +636,9 @@ def build_card(job: JobInput, *, llm: LLMClient, settings: Settings,
         draft = caller.json("zhongshu", prompt("zhongshu"),
                             _zhongshu_user(job, verified, category, regulated, baseline))
         card, d2a = checks.apply_d2(draft, verified=verified, category=category,
-                                    baseline=baseline, brands=job.brands)
-        errs = checks.validate_card(card, baseline_refs=refs, allowed=allowed, brands=job.brands)
+                                    baseline=baseline, brands=job.brands, writer_direction=job.direction)
+        errs = checks.validate_card(card, baseline_refs=refs, allowed=allowed, brands=job.brands,
+                                    materials=job.materials)
 
         # ── 门下 ──
         gate = {"d1_dropped": d1, "d1_kept": kept, "d2": d2a, "invalid": errs}
@@ -610,7 +666,7 @@ def build_card(job: JobInput, *, llm: LLMClient, settings: Settings,
             else:
                 rev_card = rv.get("card") if isinstance(rv.get("card"), dict) else rv
                 card, d2b = checks.apply_d2(rev_card, verified=verified, category=category,
-                                            baseline=baseline, brands=job.brands)
+                                            baseline=baseline, brands=job.brands, writer_direction=job.direction)
                 rounds = 2
         unresolved = settle_issues(before, card, hard)
         settle_counts: Any = Counter()
@@ -638,8 +694,9 @@ def build_card(job: JobInput, *, llm: LLMClient, settings: Settings,
                       "unresolved": unresolved}
     row_review = {"verdict": review_verdict, "menxia_verdict": verdict, "rounds": rounds,
                   "issues": issues, "forced": [f["path"] for f in forced], "unresolved": unresolved}
+    # 最后一道: 本仓的规则 + 写作台 validate 本身(带这一版的资料原文, 和写作台简报那条路一样核出处)。
     errs = checks.validate_card(card, baseline_refs=refs, allowed=allowed, brands=job.brands,
-                                min_directions=min_dirs)
+                                min_directions=min_dirs, materials=job.materials)
     if errs:
         return _fail("invalid_card", review=row_review, invalid=errs, dropped=dropped)
     run = ledger.as_run(**run_extra, ms=int((time.monotonic() - t_start) * 1000), dropped=dropped,

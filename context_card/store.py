@@ -10,9 +10,11 @@ Accept-Profile —— 在主线程还在读写 public.pipeline_runs 时, 那等�
   id, project_id, version, status(pending|building|ready|failed|retired),
   materials, parts(jsonb), direction, materials_sha, card(jsonb), review(jsonb),
   run(jsonb), attempts, claimed_at, heartbeat_at, error_class, created_at, ready_at
-可选列(启动时探测, 有就用, 没有不报错): claimable_at(024 有: 最后一段进来 + 90 秒)、
-not_before / updated_at(防抖的旧写法)、hints(jsonb, 品类线索 {"tv": 品类, "basis": "map"|"brand"};
-024 还没有这一列 —— 没有它, 品类的「品牌表」这一档就拿不到, 见 docs/context-card.md)。
+可选列(启动时探测, 有就用, 没有不报错): claimable_at(024 有, NOT NULL: 最后一段进来 + 90 秒; 认领的 CAS
+也带上它)、not_before / updated_at(防抖的旧写法)、hints(jsonb, 品类线索 {"tv": TV 品类词, "basis": "map"|"brand"},
+由写作台 insert_context_part 写: 先 tv_project_map, 再品牌表 priors.EXT_CATEGORY_BY_PROJECT 经 TV 别名。
+这一列要写作台 PR-A 在 024 里加上(024 还没在生产跑过, 加列不多一个迁移); 加上之前读到的是空,
+品类的「品牌表」这一档就跳过, 见 docs/context-card.md)。
 
 024 的两条部分唯一索引: 一个项目最多一行 pending、最多一行 building。写作台**从不碰** building 行:
 整理中又贴来一段, 它开新的一版(version+1, pending, 带上旧版的资料)。所以本仓:
@@ -21,8 +23,11 @@ not_before / updated_at(防抖的旧写法)、hints(jsonb, 品类线索 {"tv": �
     放回 pending 会撞「一行 pending」的索引, 而且新的一版已经带着这些资料;
   · 每一行的回收 / 认领各自 try, 一行出错不挡别的项目。
 
+认领 = CAS: status 还是 pending、attempts 还是读到的那个、claimable_at 已到(024 文件头写的条件 —— 读完队列到
+认领之间写作台又并进一段、把 claimable_at 往后推了 90 秒, 这次认领就落空, 等这一段的防抖)。
 认领令牌 = 本次写进去的 claimed_at。心跳与写回都带「status=building 且 claimed_at=令牌」
 条件: 行被退掉(retired)、被人手动改了、或被别的 worker 回收再认领, 这一单的写回就落空(superseded)。
+心跳顺带写一份这一单到目前为止的 run(花了多少), 进程被强杀时下一次认领也知道这一行已经花掉了多少。
 """
 
 from __future__ import annotations
@@ -144,13 +149,15 @@ class ContextStore:
                 .order("created_at").limit(limit).execute())
         return list(resp.data or [])
 
-    def try_claim(self, row_id: str, attempts_seen: int, token: str) -> bool:
-        resp = (self.aw.table(TABLE)
-                .update({"status": "building", "claimed_at": token, "heartbeat_at": token,
-                         "attempts": int(attempts_seen) + 1, "error_class": None})
-                .eq("id", row_id).eq("status", "pending").eq("attempts", int(attempts_seen))
-                .execute())
-        return bool(resp.data)
+    def try_claim(self, row_id: str, attempts_seen: int, token: str, now_iso: str | None = None) -> bool:
+        """pending → building。条件: 还是 pending、attempts 还是读到的、claimable_at 已到(有这一列时)。"""
+        q = (self.aw.table(TABLE)
+             .update({"status": "building", "claimed_at": token, "heartbeat_at": token,
+                      "attempts": int(attempts_seen) + 1, "error_class": None})
+             .eq("id", row_id).eq("status", "pending").eq("attempts", int(attempts_seen)))
+        if "claimable_at" in self.optional_cols:
+            q = q.lte("claimable_at", now_iso or token)
+        return bool(q.execute().data)
 
     def building_projects(self) -> set[str]:
         """有 building 行的项目(这些项目的 pending 行先不认领)。"""
@@ -185,8 +192,12 @@ class ContextStore:
         resp = self.aw.table(TABLE).select("*").eq("id", row_id).limit(1).execute()
         return (resp.data or [None])[0]
 
-    def heartbeat(self, row_id: str, token: str) -> bool:
-        resp = (self.aw.table(TABLE).update({"heartbeat_at": _iso(datetime.now(timezone.utc))})
+    def heartbeat(self, row_id: str, token: str, run: dict | None = None) -> bool:
+        """心跳(带令牌)。给了 run 就一起写: 这一单到目前为止的花费(累计值), 进程被强杀也不丢账。"""
+        fields: dict[str, Any] = {"heartbeat_at": _iso(datetime.now(timezone.utc))}
+        if run is not None:
+            fields["run"] = run
+        resp = (self.aw.table(TABLE).update(fields)
                 .eq("id", row_id).eq("status", "building").eq("claimed_at", token).execute())
         return bool(resp.data)
 

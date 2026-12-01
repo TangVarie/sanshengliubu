@@ -81,6 +81,10 @@ class _Query:
         self.filters.append(lambda r: r.get(k) is not None and _cmp(r.get(k), v) >= 0)
         return self
 
+    def lte(self, k, v):
+        self.filters.append(lambda r: r.get(k) is not None and _cmp(r.get(k), v) <= 0)
+        return self
+
     def is_(self, k, v):
         assert v == "null"
         self.filters.append(lambda r: r.get(k) is None)

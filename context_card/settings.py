@@ -3,10 +3,12 @@
   CONTEXT_JOBS                 1 = worker 起背景卡认领线程; 其余(含不设) = 不起。默认关。
   CONTEXT_MONTHLY_JOB_CAP      每月(北京时间自然月)最多认领几次构建, 默认 40。
                                计的是认领次数(attempts 之和, 退还的那几次也算), 不是成功张数 —— 钱按调用花。
-  CONTEXT_MAX_WEIGHTED_TOKENS  单次构建的加权 token 上限, 默认 145000。
+  CONTEXT_MAX_WEIGHTED_TOKENS  一次构建(一行 = 一版资料, 含它的全部认领: 重试、被停机打断后重来的都算)的
+                               加权 token 上限, 默认 145000。
                                加权 = 输入 + 4.2 × 输出(主力 Kimi 档的输出/输入单价比)。按价目表
                                (Kimi 档 $0.95/M 输入, 汇率 7.2)145000 ≈ ¥0.99, 守住 owner 批的单次 ≤ ¥1;
-                               DeepSeek 岗位更便宜。每一次请求都计入(重试的、超时按最坏情况估的)。
+                               DeepSeek 岗位更便宜。每一次请求都计入(重试的、超时按最坏情况估的、停机时还在路上的
+                               按最坏情况估的); 前几次认领花掉的记在行的 run 里, 下一次认领接着往上记。
   CONTEXT_POLL_SECONDS         认领线程的轮询间隔, 默认 30。
   CONTEXT_STALE_MINUTES        building 行心跳停多久算僵尸, 默认 20。
   CONTEXT_MAX_ATTEMPTS         每行最多认领几次, 默认 2。worker 停机打断的、认领被收回的那几次退还, 不算

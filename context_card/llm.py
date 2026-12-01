@@ -8,6 +8,8 @@ KIMI_ASSIST_TIMEOUT_SECONDS(120s, 给页面上等着的人用), 也没法传 thi
   · 瞬时错误 pipeline.llm_retry._is_transient 的指纹(欠费不算瞬时); 但**不用** call_with_retry:
              它重试时把报错正文前 200 字打进日志, 而且重试的那几次不进账本。这里一次 complete() 只发一次
              请求, 重试由 stages 来做 —— 每一次都单独记账(超时按最坏情况扣预算), 日志只有类别。
+             anthropic SDK 自己默认还会悄悄重试 2 次(超时、连接错误、408/409/429、5xx 都算), 那几次既不进账本,
+             墙钟上限到了以后还会在后台线程里接着发 —— 所以客户端一律 with_options(max_retries=0)。
   · 墙钟上限 与 kimi_client 相同的 ThreadPoolExecutor 硬上限
   · JSON     由 stages 用 kimi_client._extract_json 解析, 从不修补截断
 
@@ -109,6 +111,11 @@ class VendorLLM:
             client = get_client_for_model(model)
         except Exception as exc:  # noqa: BLE001 — 没配 key / 路由不通
             raise LLMError("not_configured", exc_type=type(exc).__name__) from None
+        # SDK 默认 max_retries=2: 一次 complete() 会变成最多 3 个请求(都可能计费), 账本只记一次, 墙钟上限到了
+        # 以后剩下的重试还在后台线程里发。关掉, 重试只由 stages 做、每次入账。
+        with_options = getattr(client, "with_options", None)
+        if callable(with_options):
+            client = with_options(max_retries=0)
 
         send_thinking = (_model_vendor(model) == "kimi" and self.kimi_thinking == "disabled"
                          and not _THINKING_REJECTED.is_set())

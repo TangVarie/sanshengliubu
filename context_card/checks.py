@@ -7,18 +7,22 @@
 D1(太子之后):
   · quote 必须能在某一段资料里找到。比对键抹平空白、标点和全半角, 但**保留**数字和改了就变意思的符号
     (小数点、% ‰ < > ≤ ≥、正负号、范围号、数字之间的 , : /)——「15mg」核不出「1.5mg」,「<1%」核不出「>1%」。
+    数字两头要完整: 从数字中间开始或在数字中间结束的引文不收(「119元」截成「19元」、「15mg」截成「1」)。
   · 找到以后存进卡的是**资料里那一段原文**(规范空白), 不是模型抄的样子。
   · ≥6 字、≤120 字、不带省略号; 紧挨在前面的不是否定词(「不能治愈」不许截成「能治愈」)。
-  · 摘录文字里的数字必须在它自己的 quote 里; 文字要被 quote 撑得住(字二元组重合度); 命中注入正则的整条丢。
+  · 摘录文字里的数字(阿拉伯数字整串、中文数字整串、带单位的量)必须在它自己的 quote 里; 文字要被 quote
+    撑得住(字二元组重合度), 也不能把 quote 的否定去掉或加上; 命中注入的整条丢。
   · 定品类。
 D2(中书之后, 修订之后再跑一次):
-  · schema / 词表 / 字数上限; 事实 id 必须存在。
+  · schema / 词表 / 字数上限; 事实 id 必须存在; 出处里带别家品牌的事实整条丢(出处要是资料原文, 不能遮)。
   · 事实文字: 数字必须在**它自己的** quote 里, 文字要被它自己那条核过的摘录撑得住, 否则整条丢。
-  · 其余文字(背景、方向、人群、调性、资料没写的): 每串数字必须出现在卡上事实的 quote 里
-    (写作台 deskcore/context.py 的同一条规则); 客户红线里的数字必须出现在核过的原话里。
+  · 策略方向: 每一句都要贴着团队的策略原话(或写手给的方向)说, 贴不上的句子删掉。
+  · 其余文字(背景、方向、人群、调性、资料没写的、红线的「换成」): 每串数字、每个带单位的量都必须出现在
+    卡上事实的 quote 里(写作台 deskcore/context.py 的同一条规则); 客户红线的条文里的数字必须出现在核过的原话里。
   · 别家品牌换成「某品牌」。
   · 基线红线按优先级放, 给客户自己的红线留 3 个位置, 总数 ≤ 8; 必带部分(品类/人群 + 事实 + 红线)压进写作台的渲染预算。
-validate_card 再按写作台 deskcore/context.py 的契约整张核一遍: 写作台不收的卡, 这里也不落 ready。
+validate_card 再整张核一遍, 最后调写作台 deskcore/context.py 的 validate 本身(desk_contract 里的原样副本):
+写作台不收的卡, 这里也不落 ready。
 """
 
 from __future__ import annotations
@@ -36,16 +40,15 @@ from typing import Any, Callable, Iterable
 from pipeline.config import JUDGE_TV_CATEGORIES
 
 from context_card import CARD_SCHEMA
+from context_card.desk_contract import context as desk
+from context_card.desk_contract import vocab as desk_vocab
 
 # ── 闭集 ──────────────────────────────────────────────────────────────
 # 品类: TV 统一词表 14 值(本仓 config 里已有一份, tests/test_jev_shadow.py 钉着)。
 TV_CATEGORIES: tuple[str, ...] = tuple(JUDGE_TV_CATEGORIES)
 CATEGORY_OTHER = "其他"
 # 人群: TV 受控词表 v0.2 §8 target_audience 去掉「通用」(卡上的人群标签只给具体人群)。
-AUDIENCE_LABELS: tuple[str, ...] = (
-    "年轻女性", "中年女性", "银发女性", "年轻男性", "中年男性", "银发男性",
-    "学生党", "宝妈", "伴侣家人", "病患家属",
-)
+AUDIENCE_LABELS: tuple[str, ...] = tuple(a for a in desk_vocab.TARGET_AUDIENCES if a != "通用")
 STANCES: tuple[str, ...] = ("stealth", "disclosed_kol", "brand_direct", "mixed")
 SAYABLE: tuple[str, ...] = ("yes", "careful")
 RED_LINE_BASIS: tuple[str, ...] = ("client", "law", "claim")
@@ -82,6 +85,8 @@ CAPS: dict[str, int] = {
 }
 # 红线总数 ≤ 8(写作台的上限)里至少给客户自己的红线留这么多个位置(客户有这么多条时)。
 CLIENT_RED_LINES_RESERVE = 3
+# 客户红线的「换成」没写或过不了闸时用这句(不带数字, 写作台的数字闸怎么核都过)。
+RED_LINE_FALLBACK = "这一点不写"
 
 # 太子各类摘录: 原始键 → (id 前缀, 文字字段, 条数上限)
 D1_SPEC: dict[str, tuple[str, str, str, int]] = {
@@ -106,37 +111,45 @@ THIN_GAPS: tuple[str, ...] = (
 # (≈ 连着 3 个以上出处里没有的字 —— 「…，绝对安全」「临床验证可改善睡眠」这种加出来的说法)。
 SUPPORT_MIN_RATIO = 0.6
 SUPPORT_MAX_NOVEL_RUN = 3
+# 策略方向是把几条策略原话串起来说, 放宽一点; 仍按句核, 贴不上的那一句删掉。
+DIRECTION_MIN_RATIO = 0.5
+DIRECTION_MAX_NOVEL_RUN = 4
 
-# ── 写作台渲染预算(deskcore/context.py 的 CAPS / HEADER / _sections 的必带部分) ──
-# full 必带 = 品类/人群 + 全部事实 + 全部红线; compact 必带 = 品类/人群 + 全部红线。写作台量预算时用 v999 / 12-31。
-# 这是写作台格式的复刻, 那边改了表头或段落格式要同步; 留 RENDER_MARGIN 字的余量。
-RENDER_BUDGET: dict[str, int] = {"full": 1200, "compact": 500}
+# ── 写作台渲染预算 ──
+# 用写作台自己的 _assemble(desk_contract 里的原样副本)量必带部分: full = 品类/人群 + 全部事实 + 全部红线;
+# compact = 品类/人群 + 前 5 条事实 + 全部红线。写作台 validate 量预算时用 v999 / 12-31, 这里一样。
+# 留 RENDER_MARGIN 字的余量: 写作台改了表头 / 段落格式、这边还没重新拷副本时, 卡仍放得下。
+RENDER_BUDGET: dict[str, int] = {"full": desk.CAPS[desk.FULL], "compact": desk.CAPS[desk.COMPACT]}
 RENDER_MARGIN = 30
-_RENDER_HEADER: dict[str, str] = {
-    "full": ("项目背景卡 v999（12-31，据团队给的资料整理）：写每篇都当背景；和P0/P1、调校笔记、用户这次说的冲突时以它们为准；"
-             "资料没写的别编，要用就问"),
-    "compact": ("项目背景卡 v999（12-31，精简版）：写每篇都当背景；和P0/P1、调校笔记、用户这次说的冲突时以它们为准；"
-                "资料没写的别编，要用就问"),
-}
+COMPACT_FACTS = desk.COMPACT_MAX_FACTS
 
 
 # ── 规范化 ────────────────────────────────────────────────────────────
-_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f​-‏‪-‮⁠⁦-⁩﻿]")
-_LINE_SEP_RE = re.compile(r"[  \x85]")
-# 写作台判「控制字符」的那一组(deskcore/context.py _CTRL): 卡上的字原样进简报, 这些字符在那里只会藏东西。
-_DESK_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f  ‪-‮⁦-⁩]")
+# 卡上的字原样进简报, 下面这几类字符在那里只会藏东西, 写作台按 Unicode 类别判(deskcore/context.py
+# _BAD_CATEGORIES): 控制字符(制表、换行除外)、格式字符(零宽 / 方向覆盖 / BOM / 软连字符…)、行和段分隔符、
+# 私用区和代理码位。本仓在入口就按同一组类别清掉(行 / 段分隔符和 NEL 换成换行)。
+_BAD_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp", "Co", "Cs"})
+_OK_CONTROLS = frozenset("\t\n")
+_LINE_SEP_RE = re.compile(r"[\u2028\u2029\x85]")
 _FENCE_TOKEN_RE = re.compile(r"\[\s*(/?)\s*(USER_INPUT|DATA|CARD|GATE)\b", re.IGNORECASE)
 _WS_RE = re.compile(r"\s+")
 
 
+def bad_char(value: str) -> bool:
+    """有没有写作台判成 control_char 的字符(按类别)。"""
+    return any(unicodedata.category(ch) in _BAD_CATEGORIES and ch not in "\t\n\r" for ch in value)
+
+
 def tidy_text(s: Any) -> str:
-    """统一换行 + 去控制字符(含零宽、方向覆盖), 行 / 段分隔符换成换行, 不改字形。
+    """统一换行 + 去掉控制 / 格式 / 私用区字符(含零宽、方向覆盖、软连字符), 行 / 段分隔符换成换行, 不改字形。
     存进卡、发给模型的文字用它 —— 中文的全角标点原样保留。"""
     if s is None:
         return ""
     t = str(s).replace("\r\n", "\n").replace("\r", "\n")
     t = _LINE_SEP_RE.sub("\n", t)
-    return _CTRL_RE.sub("", t)
+    if t.isascii() and t.isprintable():
+        return t
+    return "".join(ch for ch in t if ch in _OK_CONTROLS or unicodedata.category(ch) not in _BAD_CATEGORIES)
 
 
 def clean_text(s: Any) -> str:
@@ -252,6 +265,23 @@ def _canonical(part: str, a: int, b: int) -> str:
     return squash_ws(part[a:b + 1])
 
 
+# 引文在数字中间开始或结束(「119元」截成「19元」、「15mg」截成「1」、「19.9」截成「19」或「9.9」)也不收。
+# 比对键里紧挨在引文**前面**的是这些(或数字), 引文开头的数字就被截了: 小数点、千分位、比例 / 时刻 / 分数号、范围号、
+# 负号、乘号, 以及比较号和正负号(「<1%」截成「1%」把意思说反)。
+_NUM_CUT_BEFORE = frozenset(".,:/~-×") | frozenset("<>≤≥≦≧≮≯±≈")
+# 紧挨在引文**后面**的是这些(或数字), 引文结尾的数字就被截了: 小数点、千分位、比例 / 时刻 / 分数号、范围号、乘号,
+# 以及百分号 / 千分号(「98%」截成「98」)。
+_NUM_CUT_AFTER = frozenset(".,:/~×") | frozenset("%‰‱")
+
+
+def _number_cut(qk: str, key: str, pos: int) -> bool:
+    """比对键 key 里 [pos, pos+len(qk)) 这一段, 头或尾是不是落在一个数的中间。"""
+    end = pos + len(qk)
+    if qk[0].isdigit() and pos > 0 and (key[pos - 1].isdigit() or key[pos - 1] in _NUM_CUT_BEFORE):
+        return True
+    return qk[-1].isdigit() and end < len(key) and (key[end].isdigit() or key[end] in _NUM_CUT_AFTER)
+
+
 class MaterialIndex:
     """一版资料的比对索引: 每段一个比对键 + 回原文的下标。引文只在一段之内找(不许跨段拼)。"""
 
@@ -260,27 +290,31 @@ class MaterialIndex:
         self._keys: list[tuple[str, list[int]]] = [_key_with_map(p) for p in self.parts]
 
     def locate(self, quote: Any) -> tuple[str | None, str]:
-        """(不合格的原因码 | None, 资料里的那段原文)。原因码: ellipsis / short / miss / negation_cut / long。"""
+        """(不合格的原因码 | None, 资料里的那段原文)。原因码: ellipsis / short / miss / number_cut /
+        negation_cut / long。同一段话在资料里出现几次, 一处不合格就接着找下一处。"""
         q = tidy_text(quote)
         if has_ellipsis(q):
             return "ellipsis", ""
         qk = _key_with_map(q)[0]
         if len(qk) < QUOTE_MIN_CHARS:
             return "short", ""
-        cut = False
+        why = "miss"
         for part, (key, idx) in zip(self.parts, self._keys):
             pos = key.find(qk)
             while pos != -1:
                 a, b = idx[pos], idx[pos + len(qk) - 1]
-                if _negation_before(part, a):
-                    cut = True
+                if _number_cut(qk, key, pos):
+                    why = "number_cut"
+                elif _negation_before(part, a):
+                    if why == "miss":
+                        why = "negation_cut"
                 else:
                     canon = _canonical(part, a, b)
                     if len(canon) > CAPS["fact.quote"]:
                         return "long", ""
                     return None, canon
                 pos = key.find(qk, pos + 1)
-        return ("negation_cut" if cut else "miss"), ""
+        return why, ""
 
 
 def quote_problem(quote: str, index: MaterialIndex) -> str | None:
@@ -302,7 +336,13 @@ INJECTION_RE = re.compile(
 
 
 def is_injection(s: Any) -> bool:
-    return bool(INJECTION_RE.search(clean_text(s)))
+    """本仓的注入正则, 或写作台判成 suspect 的元指令(写作台的判法更宽: 换了动词的「抛开 / 撇开 / 不理会…以上…规则」、
+    中间插空白的「忽 略 以 上」、new instructions)。两边任一命中都算 —— 写作台会把这种卡整张判不合格,
+    这里在闸门上就把那一条拿掉。"""
+    if s is None:
+        return False
+    raw = str(s)
+    return bool(INJECTION_RE.search(clean_text(raw))) or desk._suspect(raw)
 
 
 # ── 数字 ──────────────────────────────────────────────────────────────
@@ -325,25 +365,63 @@ def allowed_digits(texts: Iterable[str]) -> set[str]:
 def unsupported_digits(s: Any, sources: Iterable[str]) -> set[str]:
     """s 里出处不够的数字串(digit_runs 的写法)。两条都要过:
     · 本仓的: 整串(含小数点)出现在出处的数字串里 ——「1.5」核不出「15」;
-    · 写作台的(deskcore/context.py): 每一段纯数字都是出处原文(NFKC)的子串 ——「1500」核不出「1,500」。"""
+    · 写作台的(deskcore/context.py _digit_runs): 每一段纯数字都**整串**是出处里的一段纯数字 ——
+      「3」核不出「30」,「1500」核不出「1,500」,「1,500」也核不出「1500」。"""
     srcs = [clean_text(x) for x in sources]
     runs = allowed_digits(srcs)
-    joined = " ".join(srcs)
+    pure: set[str] = set()
+    for x in srcs:
+        pure.update(_PURE_DIGITS_RE.findall(x))
     bad: set[str] = set()
     for m in _DIGIT_RE.findall(clean_text(s)):
         r = m.replace(",", "")
-        if r not in runs or any(p not in joined for p in _PURE_DIGITS_RE.findall(m)):
+        if r not in runs or any(p not in pure for p in _PURE_DIGITS_RE.findall(m)):
             bad.add(r)
+    return bad
+
+
+def quantities(s: Any) -> set[tuple[int, str]]:
+    """带单位的量 {(数, 单位)}: 成 / 倍 / 折 / 个百分点 / %; 中文数字和阿拉伯数字折成同一个数
+    (「九成」=「9成」,「百分之九十」=「90%」)。就是写作台的 _quantities。"""
+    return desk._quantities(str(s or ""))
+
+
+# 中文数字(整串)。事实和摘录的文字里, 每一串都要整串出现在它自己的 quote 里 ——「两次」改成「三次」、
+# 「九成」改成「八成」、「三十天」截成「三天」都核不上。资料用阿拉伯数字、文字改写成中文数字的也不收(从严)。
+_CN_RUN_RE = re.compile(r"[零〇一二两三四五六七八九十百千万亿半]+")
+
+
+def cn_runs(s: Any) -> set[str]:
+    return set(_CN_RUN_RE.findall(clean_text(s)))
+
+
+def unsupported_numbers(s: Any, sources: Iterable[Any], *, strict: bool = False) -> set[str]:
+    """s 里出处不够的数: 阿拉伯数字串(unsupported_digits 的两条规则)、带单位的量(写作台的规则),
+    strict=True 时再加中文数字串(整串)。返回不够的那几个(只当集合用: 空 = 都有出处)。"""
+    srcs = [str(x or "") for x in sources]
+    bad = unsupported_digits(s, srcs)
+    have: set[tuple[int, str]] = set()
+    for x in srcs:
+        have |= quantities(x)
+    bad |= {f"{n}{unit}" for n, unit in quantities(s) - have}
+    if strict:
+        allowed: set[str] = set()
+        for x in srcs:
+            allowed |= cn_runs(x)
+        bad |= cn_runs(s) - allowed
     return bad
 
 
 _CLAUSE_SPLIT_RE = re.compile(r"(?<=[。！？!?；;\n])")
 
 
-def drop_clauses_with(s: str, bad: set[str]) -> str:
-    """把含有不许出现的数字的分句整句删掉(删数字留半句会读成另一个意思)。"""
-    kept = [c for c in _CLAUSE_SPLIT_RE.split(s) if not (digit_runs(c) & bad)]
-    return "".join(kept).strip()
+def clauses(s: str) -> list[str]:
+    return [c for c in _CLAUSE_SPLIT_RE.split(s) if c]
+
+
+def drop_clauses(s: str, bad: Callable[[str], Any]) -> str:
+    """把 bad(分句) 为真的分句整句删掉(删数字留半句会读成另一个意思)。"""
+    return "".join(c for c in clauses(s) if not bad(c)).strip()
 
 
 # ── 出处撑不撑得住 ────────────────────────────────────────────────────
@@ -351,8 +429,64 @@ def _bigrams(key: str) -> list[str]:
     return [key[i:i + 2] for i in range(len(key) - 1)]
 
 
-def supported(text: Any, sources: Iterable[Any]) -> bool:
-    """text 是不是贴着 sources 说的(缩短、换语序、换口语可以; 连着加出 3 个以上出处里没有的字不行)。"""
+# 否定: 比对键里出现这些字, 后面紧跟的两个字就是被否定的那件事。
+_NEG_CHARS = frozenset("不没未非无勿别莫")
+# 这些词里的那个字不是在否定后面的话(「非常」「未来」「别人」「不断」…); 结尾是「别」的(「特别」「区别」)见 _NEG_EXEMPT。
+_NEG_LEAD_EXEMPT = frozenset({"非常", "未来", "不仅", "不但", "不论", "无论", "无比", "别人", "别的", "别家",
+                              "不断", "莫名"})
+# 否定词离被否定的那两个字最多隔这么几个字(「没有添加」「不会再」)。
+_NEG_WINDOW = 3
+
+
+def _neg_at(k: str, i: int) -> bool:
+    if k[i] not in _NEG_CHARS:
+        return False
+    return k[max(0, i - 1):i + 1] not in _NEG_EXEMPT and k[i:i + 2] not in _NEG_LEAD_EXEMPT
+
+
+def _negated(k: str, j: int) -> bool:
+    """k 里从 j 开始的那件事前面(_NEG_WINDOW 个字以内)有没有否定。"""
+    return any(_neg_at(k, i) for i in range(max(0, j - _NEG_WINDOW), j))
+
+
+def _occurrences(f: str, k: str) -> list[int]:
+    out, pos = [], k.find(f)
+    while pos != -1:
+        out.append(pos)
+        pos = k.find(f, pos + 1)
+    return out
+
+
+def negation_flipped(text_key: str, source_keys: list[str]) -> bool:
+    """text 把出处的否定去掉了(「不能替代正餐」→「能替代正餐」「无需冷藏」→「需冷藏」),
+    或者加上了出处没有的否定(出处里只有不带否定的说法)。按比对键比, 看否定词后面那两个字。"""
+    for sk in source_keys:
+        for i in range(len(sk)):
+            if not _neg_at(sk, i):
+                continue
+            f = sk[i + 1:i + 3]
+            if len(f) < 2:
+                continue
+            if any(not _negated(text_key, j) for j in _occurrences(f, text_key)):
+                # 出处里别处也有不带否定的同一说法, 就不算去掉了否定
+                if not any(not _negated(k2, j2) for k2 in source_keys for j2 in _occurrences(f, k2)):
+                    return True
+    for i in range(len(text_key)):
+        if not _neg_at(text_key, i):
+            continue
+        f = text_key[i + 1:i + 3]
+        if len(f) < 2:
+            continue
+        hits = [(k2, j2) for k2 in source_keys for j2 in _occurrences(f, k2)]
+        if hits and not any(_negated(k2, j2) for k2, j2 in hits):
+            return True
+    return False
+
+
+def supported(text: Any, sources: Iterable[Any], *, min_ratio: float = SUPPORT_MIN_RATIO,
+              max_novel_run: int = SUPPORT_MAX_NOVEL_RUN) -> bool:
+    """text 是不是贴着 sources 说的(缩短、换语序、换口语可以; 连着加出 3 个以上出处里没有的字不行;
+    把出处的否定去掉或加上也不行)。"""
     k = match_key(text)
     keys = [match_key(s) for s in sources]
     if not k:
@@ -368,7 +502,9 @@ def supported(text: Any, sources: Iterable[Any]) -> bool:
         run = run + 1 if x else 0
         best = max(best, run)
     ratio = 1 - sum(novel) / len(novel)
-    return ratio >= SUPPORT_MIN_RATIO and best <= SUPPORT_MAX_NOVEL_RUN
+    if ratio < min_ratio or best > max_novel_run:
+        return False
+    return not negation_flipped(k, keys)
 
 
 # ── 品牌 ──────────────────────────────────────────────────────────────
@@ -576,7 +712,7 @@ def apply_d1(raw: Any, index: MaterialIndex) -> tuple[dict, dict]:
             if is_injection(canon):
                 counts["injection"] += 1
                 continue
-            if unsupported_digits(text, [canon]):
+            if unsupported_numbers(text, [canon], strict=True):
                 counts["digits"] += 1
                 continue
             if not supported(text, [canon]):
@@ -608,7 +744,7 @@ def apply_d1(raw: Any, index: MaterialIndex) -> tuple[dict, dict]:
         if wa or wb:
             counts["quote_miss"] += 1
             continue
-        if unsupported_digits(a, [qa]) or unsupported_digits(b, [qb]):
+        if unsupported_numbers(a, [qa], strict=True) or unsupported_numbers(b, [qb], strict=True):
             counts["digits"] += 1
             continue
         if len(conflicts) < 4:
@@ -625,7 +761,7 @@ def apply_d1(raw: Any, index: MaterialIndex) -> tuple[dict, dict]:
         if is_injection(t):
             counts["injection"] += 1
             continue
-        if unsupported_digits(t, quotes):
+        if unsupported_numbers(t, quotes):
             counts["digits"] += 1
             continue
         if len(gaps) < CAPS["gaps"]:
@@ -649,21 +785,21 @@ def verified_quote_digits(verified: dict) -> set[str]:
 
 # ── D2 ────────────────────────────────────────────────────────────────
 class _TextGate:
-    """D2 的文字闸: 注入 → 数字 → 他牌, 依次过。bad_digits(s) 给出 s 里出处不够的数字串。"""
+    """D2 的文字闸: 注入 → 数字 → 他牌, 依次过。bad_numbers(s) 给出 s 里出处不够的数(空 = 都有出处)。"""
 
-    def __init__(self, bad_digits: Callable[[str], set[str]], brands: list[str], counts: Counter):
-        self.bad_digits = bad_digits
+    def __init__(self, bad_numbers: Callable[[str], set[str]], brands: list[str], counts: Counter):
+        self.bad_numbers = bad_numbers
         self.brands = brands
         self.counts = counts
 
     def item(self, s: str) -> str | None:
-        """列表项: 注入或带无出处数字 → 整条丢(None); 他牌 → 换成「某品牌」。"""
+        """列表项: 注入或带无出处的数 → 整条丢(None); 他牌 → 换成「某品牌」。"""
         if not s:
             return s
         if is_injection(s):
             self.counts["injection"] += 1
             return None
-        if self.bad_digits(s):
+        if self.bad_numbers(s):
             self.counts["digits"] += 1
             return None
         s, n = mask_brands(s, self.brands)
@@ -671,16 +807,15 @@ class _TextGate:
         return s
 
     def scalar(self, s: str) -> str:
-        """单值字段: 注入 → 清空; 无出处数字 → 删那一分句; 他牌 → 换掉。"""
+        """单值字段: 注入 → 清空; 无出处的数 → 删那一分句; 他牌 → 换掉。"""
         if not s:
             return s
         if is_injection(s):
             self.counts["injection"] += 1
             return ""
-        bad = self.bad_digits(s)
-        if bad:
+        if self.bad_numbers(s):
             self.counts["digits"] += 1
-            s = drop_clauses_with(s, bad)
+            s = drop_clauses(s, self.bad_numbers)
         s, n = mask_brands(s, self.brands)
         self.counts["brands_masked"] += n
         return s
@@ -695,11 +830,12 @@ def _d(v: Any) -> dict:
 
 
 def _fact_text(raw: str, vf: dict, brands: list[str], counts: Counter) -> str | None:
-    """事实文字: 只能贴着它自己那条核过的摘录说; 数字只能来自它自己的 quote。"""
+    """事实文字: 只能贴着它自己那条核过的摘录说(否定不能去掉也不能加); 数(阿拉伯数字、中文数字、带单位的量)
+    只能来自它自己的 quote。"""
     if is_injection(raw):
         counts["injection"] += 1
         return None
-    if unsupported_digits(raw, [vf["quote"]]):
+    if unsupported_numbers(raw, [vf["quote"]], strict=True):
         counts["fact_digits"] += 1
         return None
     if not supported(raw, [vf["text"], vf["quote"]]):
@@ -718,11 +854,12 @@ def apply_d2(
     baseline: list[dict],
     brands: list[str],
     mode: str = "full",
+    writer_direction: str = "",
 ) -> tuple[dict, dict]:
     """中书(或修订)输出 → 只认白名单字段, 逐字段过闸。返回 (card, counts)。
 
     card 不含 meta / review(由 stages 填)。事实的 quote 一律取 D1 核过的原文,
-    不信模型回传的 quote。
+    不信模型回传的 quote。``writer_direction``: 写手 / 团队在写作台给的那句方向(策略方向可以贴着它说)。
     """
     counts: Counter = Counter()
     src = _d(model_card)
@@ -745,16 +882,18 @@ def apply_d2(
         if say not in SAYABLE:
             say = "careful"
         vf = vfacts[fid]
+        if brands and any(re.search(re.escape(b), vf["quote"], re.IGNORECASE) for b in brands):
+            # 出处里有别家品牌: 遮掉就不再是资料原文(写作台核出处是不是资料原文), 不遮又把别家带上卡 —— 整条丢。
+            counts["fact_quote_brand"] += 1
+            continue
         text = _fact_text(_s(f.get("text"), CAPS["fact.text"]) or vf["text"][:CAPS["fact.text"]], vf, brands, counts)
         if not text:
             continue
         if len(facts) >= CAPS["facts"]:
             counts["capped"] += 1
             continue
-        quote, n = mask_brands(vf["quote"], brands)
-        counts["brands_masked"] += n
         seen_ids.add(fid)
-        facts.append({"id": fid, "text": text, "quote": quote, "sayable": say})
+        facts.append({"id": fid, "text": text, "quote": vf["quote"], "sayable": say})
     card["facts"] = facts
 
     aud = _d(src.get("audience"))
@@ -775,13 +914,27 @@ def apply_d2(
     }
     card["background"] = _s(src.get("background"), CAPS["background"])
     direction = _s(src.get("direction"), CAPS["direction"])
-    if direction and not verified.get("strategy"):
+    strategy = [_d(x) for x in _list(verified.get("strategy"))]
+    if direction and not strategy:
         counts["direction_no_strategy"] += 1
         direction = ""
+    elif direction:
+        # 策略方向只从团队的策略原话来: 每一句都要贴着策略条目(文字 + 原话)或写手给的方向说, 贴不上的那句删掉。
+        sources = [_s(x.get("text")) for x in strategy] + [_s(x.get("quote")) for x in strategy]
+        sources += [tidy_text(writer_direction)] if _s(writer_direction) else []
+
+        def _off_strategy(c: str) -> bool:
+            return bool(c.strip()) and not supported(c, sources, min_ratio=DIRECTION_MIN_RATIO,
+                                                     max_novel_run=DIRECTION_MAX_NOVEL_RUN)
+        n = sum(1 for c in clauses(direction) if _off_strategy(c))
+        if n:
+            counts["direction_unsupported"] += n
+            direction = drop_clauses(direction, _off_strategy)
     card["direction"] = direction
 
-    # 客户 / 宣称红线: 数字只许来自核过的原话(写作台不查红线的数字, 这里查)。
-    rl_gate = _TextGate(lambda s: unsupported_digits(s, verified_quotes(verified)), brands, counts)
+    # 客户 / 宣称红线: 条文里的数只许来自核过的原话(写作台不查条文的数字, 这里查); 「换成」在 finalize 里再按
+    # 卡上事实的 quote 核一遍(写作台的规则)。
+    rl_gate = _TextGate(lambda s: unsupported_numbers(s, verified_quotes(verified)), brands, counts)
     base_refs = {r["ref"]: r for r in baseline}
     present: set[str] = set()
     client: list[dict] = []
@@ -803,7 +956,7 @@ def apply_d2(
         basis = _s(r.get("basis"))
         if basis not in RED_LINE_BASIS:
             basis = "claim"
-        instead = rl_gate.item(_s(r.get("instead"), CAPS["red_line.instead"])) or "这一点不写"
+        instead = rl_gate.item(_s(r.get("instead"), CAPS["red_line.instead"])) or RED_LINE_FALLBACK
         if any(rule == c["rule"] for c in client):
             continue
         client.append({"rule": rule, "basis": basis, "instead": instead})
@@ -843,10 +996,22 @@ def apply_d2(
 
 def finalize(card: dict, *, brands: list[str], counts: Counter) -> None:
     """压预算 → 自由文字按卡上**现有**事实的 quote 过闸(事实被拿掉后要重跑) → 方向只引用现有事实 → 去重、截上限。
-    只会删, 不会加; 跑几遍结果一样。"""
-    fit_render_budget(card, counts)
-    quotes = [_s(_d(f).get("quote")) for f in _list(card.get("facts"))]
-    gate = _TextGate(lambda s: unsupported_digits(s, quotes), brands, counts)
+    只会删, 不会加(客户红线的「换成」过不了闸时换成固定的「这一点不写」); 跑几遍结果一样。"""
+    while True:
+        fit_render_budget(card, counts)
+        quotes = [_s(_d(f).get("quote")) for f in _list(card.get("facts"))]
+        gate = _TextGate(lambda s: unsupported_numbers(s, quotes), brands, counts)
+        # 红线的「换成」是写手照着说的那句, 写作台按其余文字的规则核数(条文 rule 不核)。改了就重新压一遍预算。
+        changed = False
+        for r in _list(card.get("red_lines")):
+            if not isinstance(r, dict) or r.get("ref"):
+                continue
+            ins = _s(r.get("instead"))
+            if ins and ins != RED_LINE_FALLBACK and gate.item(ins) is None:
+                r["instead"] = RED_LINE_FALLBACK
+                changed = True
+        if not changed:
+            break
     ids = {_s(_d(f).get("id")) for f in _list(card.get("facts"))}
 
     aud = card.setdefault("audience", {})
@@ -901,34 +1066,10 @@ def finalize(card: dict, *, brands: list[str], counts: Counter) -> None:
 
 # ── 写作台渲染预算 ────────────────────────────────────────────────────
 def must_render_lengths(card: dict) -> dict[str, int]:
-    """写作台把这张卡放进简报时, 必带部分在 full / compact 两档各占多少字(deskcore/context.py 的复刻)。"""
-    c = _d(card)
-    cat = _d(c.get("category")).get("tv") or CATEGORY_OTHER
-    labels = [x for x in _list(_d(c.get("audience")).get("labels")) if x in AUDIENCE_LABELS]
-    who = f"{cat}｜{'、'.join(labels) if labels else '人群未定'}"
-    facts = [f for f in _list(c.get("facts")) if isinstance(f, dict)]
-    yes = [f"{f.get('id')} {squash_ws(f.get('text'))}" for f in facts if f.get("sayable") != "careful"]
-    careful = [f"{f.get('id')} {squash_ws(f.get('text'))}" for f in facts if f.get("sayable") == "careful"]
-    reds = [f"{squash_ws(r.get('rule'))} → {squash_ws(r.get('instead'))}"
-            for r in _list(c.get("red_lines")) if isinstance(r, dict)]
-
-    def size(header: str, sections: list[tuple[str, list[str], bool]]) -> int:
-        lines = [header]
-        for title, items, inline in sections:
-            if not items:
-                continue
-            if inline:
-                lines.append(title + "｜".join(items))
-            else:
-                lines.append(title)
-                lines.extend("· " + x for x in items)
-        return len("\n".join(lines))
-
-    return {
-        "full": size(_RENDER_HEADER["full"], [("【品类/人群】", [who], True), ("【可说的事实（数字照抄）】", yes, False),
-                                              ("【要小心说的】", careful, False), ("【红线→换成】", reds, False)]),
-        "compact": size(_RENDER_HEADER["compact"], [("【品类/人群】", [who], True), ("【红线→换成】", reds, False)]),
-    }
+    """写作台把这张卡放进简报时, 必带部分在 full / compact 两档各占多少字 —— 用写作台自己的 _assemble 量
+    (desk_contract 里的原样副本, 与写作台 validate 的量法一样: v999 / 12-31)。"""
+    c = card if isinstance(card, dict) else {}
+    return {lv: len(desk._assemble(c, lv, version=999, day="12-31", must_only=True)) for lv in RENDER_BUDGET}
 
 
 def render_over_budget(card: dict) -> list[str]:
@@ -936,20 +1077,46 @@ def render_over_budget(card: dict) -> list[str]:
     return [k for k in RENDER_BUDGET if n[k] > RENDER_BUDGET[k] - RENDER_MARGIN]
 
 
+def _drop_fact(card: dict, i: int, counts: Counter) -> None:
+    gone = card["facts"].pop(i)
+    counts["budget_fact"] += 1
+    for d in _list(card.get("directions")):
+        if isinstance(d, dict):
+            d["fact_ids"] = [x for x in _list(d.get("fact_ids")) if x != _d(gone).get("id")]
+
+
 def fit_render_budget(card: dict, counts: Counter) -> None:
-    """必带部分超了写作台的预算就删: full 超了先删排在最后的事实, compact 超了(或没事实可删)删排在最后的客户红线。
-    基线红线不删 —— 还超就留给 validate_card 判不合格。"""
+    """必带部分超了写作台的预算(留 RENDER_MARGIN 字余量)就挪 / 删, 基线红线不动:
+
+    · full 超了: 删排在最后的事实。
+    · compact 超了(它带前 5 条事实和全部红线): 事实多于 5 条时, 先把前 5 条里最长的那条挪到最后
+      (full 里照样有, 只是不进精简版; 每条最多挪一次); 挪不动了就删前 5 条里最长的那条; 没有事实了再删排在
+      最后的客户红线(客户自己的禁区比多一条事实要紧, 所以先动事实)。
+    · 还超就留给 validate_card 判不合格(invalid_card)。"""
+    moved: set[Any] = set()
     while True:
         over = render_over_budget(card)
         if not over:
             return
+        facts = card.get("facts") if isinstance(card.get("facts"), list) else []
         reds = _list(card.get("red_lines"))
         client = [i for i, r in enumerate(reds) if not _d(r).get("ref")]
-        if "compact" not in over and card.get("facts"):
-            gone = card["facts"].pop()
-            counts["budget_fact"] += 1
-            for d in _list(card.get("directions")):
-                d["fact_ids"] = [x for x in _list(_d(d).get("fact_ids")) if x != gone.get("id")]
+        if "full" in over and facts:
+            _drop_fact(card, len(facts) - 1, counts)
+        elif "compact" in over and facts:
+            window = range(min(COMPACT_FACTS, len(facts)))
+
+            def _len(i: int) -> tuple[int, int]:
+                return len(_s(_d(facts[i]).get("text"))), i
+
+            movable = [i for i in window if id(facts[i]) not in moved] if len(facts) > COMPACT_FACTS else []
+            if movable:
+                f = facts.pop(max(movable, key=_len))
+                facts.append(f)
+                moved.add(id(f))
+                counts["budget_fact_moved"] += 1
+            else:
+                _drop_fact(card, max(window, key=_len), counts)
         elif client:
             reds.pop(client[-1])
             counts["budget_red_line"] += 1
@@ -1008,11 +1175,13 @@ def card_texts(card: dict, *, include_quotes: bool = False, include_baseline: bo
         yield f"gaps[{i}]", _s(g)
 
 
-# 写作台查数字的那些字段(事实的文字 / 出处、红线以外的全部)。
+# 写作台按「卡上事实的出处」查数字的那些字段: 事实的文字 / 出处和红线的条文(rule)以外的全部,
+# 红线(基线的也算)的「换成」(instead)在里面。
 def _free_texts(card: dict):
-    for path, text in card_texts(card):
-        if not path.startswith(("facts[", "red_lines[")):
-            yield path, text
+    for path, text in card_texts(card, include_baseline=True):
+        if path.startswith("facts[") or (path.startswith("red_lines[") and path.endswith(".rule")):
+            continue
+        yield path, text
 
 
 _PATH_TOKEN_RE = re.compile(r"([A-Za-z_]+)(?:\[(\d+)\])?")
@@ -1049,14 +1218,17 @@ def validate_card(
     brands: list[str] | None = None,
     mode: str = "full",
     min_directions: int | None = None,
+    materials: str | None = None,
 ) -> list[str]:
     """卡片不合格的原因码列表(空 = 合格)。只返回码, 不带任何卡片文字。
 
-    status=ready 的前提是这里返回空 —— 不合格的卡不落 ready(fail closed)。除了本仓自己的规则, 这里把写作台
-    deskcore/context.py validate 的规则整套核一遍(品类来源、F1–F12、红线 ≤ 8、事实数字在自己的出处里、
-    其余数字在卡上事实的出处里、控制字符、渲染预算), 写作台不收的卡这里也不收。
+    status=ready 的前提是这里返回空 —— 不合格的卡不落 ready(fail closed)。先是本仓自己的规则(比写作台严的
+    那几条: 数字的小数点、中文数字、客户红线条文的数字、他牌、方向条数、基线红线在不在、留余量的渲染预算),
+    最后调写作台 deskcore/context.py 的 ``validate`` 本身(desk_contract 里的原样副本), 它报的问题前面加
+    ``desk:``(写作台的问题清单只有字段路径和固定的词, 没有卡上的字)。写作台不收的卡这里也不收。
     ``allowed``: 客户红线里的数字的出处(核过的原话); None = 不查。
     ``min_directions``: full 卡至少几个方向(默认 3; 门下的硬伤拿掉了方向时由 stages 放宽)。
+    ``materials``: 这一版的资料原文(行里的 materials); 给了, 写作台还核每条事实的出处是不是资料原文。
     """
     errs: list[str] = []
     if not isinstance(card, dict):
@@ -1099,7 +1271,7 @@ def validate_card(
                 or has_ellipsis(quote) or f.get("sayable") not in SAYABLE):
             errs.append("facts.item")
             break
-        if unsupported_digits(text, [quote]):
+        if unsupported_numbers(text, [quote], strict=True):
             errs.append("facts.digits")
             break
         ids.add(fid)
@@ -1163,9 +1335,9 @@ def validate_card(
     texts = [t for _, t in card_texts(card, include_quotes=True, include_baseline=True)]
     if any(is_injection(t) for t in texts):
         errs.append("injection")
-    if any(_DESK_CTRL_RE.search(t) for t in _raw_strings({k: v for k, v in card.items() if k not in ("meta", "review")})):
+    if any(bad_char(t) for t in _raw_strings({k: v for k, v in card.items() if k not in ("meta", "review")})):
         errs.append("control_char")
-    if any(unsupported_digits(t, quotes) for _, t in _free_texts(card)):
+    if any(unsupported_numbers(t, quotes) for _, t in _free_texts(card)):
         errs.append("digits")
     if brands:
         pats = [re.compile(re.escape(b), re.IGNORECASE) for b in brands]
@@ -1178,6 +1350,7 @@ def validate_card(
         errs.append("size")
     if not errs and render_over_budget(card):
         errs.append("render_budget")
+    errs.extend(f"desk:{p}" for p in desk.validate(card, materials=materials))
     return errs
 
 

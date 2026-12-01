@@ -170,6 +170,10 @@ def _try_dispatch_one(db, active: list[dict]) -> bool:
     return False
 
 
+# 停机时最多等背景卡线程交回手上的行这么久(它的心跳线程在停机信号后约 3 秒内交回; 卡在模型请求里的那个线程不等)。
+CONTEXT_STOP_WAIT_SECONDS = 20
+
+
 def _start_context_jobs(stop_event: threading.Event, **kwargs) -> threading.Thread | None:
     """按 CONTEXT_JOBS 起背景卡线程;没开或起失败都返回 None,绝不让 worker 起不来。"""
     try:
@@ -179,6 +183,21 @@ def _start_context_jobs(stop_event: threading.Event, **kwargs) -> threading.Thre
     except Exception as e:  # noqa: BLE001
         logger.warning("[worker] 背景卡线程没起来(%s),流水线照常", type(e).__name__)
         return None
+
+
+def _wait_context_jobs(thread: threading.Thread | None, limit: float = CONTEXT_STOP_WAIT_SECONDS) -> None:
+    """停机时等背景卡线程把手上认领的行交回去(pending(stopping),这次认领退还)或者线程退出,最多 limit 秒。
+    线程是 daemon:不等的话主线程一返回进程就退,行留在 building、这次认领白白用掉,20 分钟后才被回收。"""
+    if thread is None:
+        return
+    idle = getattr(thread, "context_idle", None)
+    deadline = time.monotonic() + max(0.0, limit)
+    while thread.is_alive() and not _FORCE_EXIT.is_set() and time.monotonic() < deadline:
+        if idle is not None and idle.is_set():
+            return
+        thread.join(timeout=0.2)
+    if thread.is_alive() and not (idle is not None and idle.is_set()):
+        logger.warning("[worker] 背景卡线程 %ss 内没交回手上的行,留给僵尸回收", limit)
 
 
 def main() -> None:
@@ -211,8 +230,8 @@ def main() -> None:
     )
 
     # 项目背景卡认领线程:独立于 run 槽位,默认关(CONTEXT_JOBS=1 才起)。
-    # 它自己出错只会让自己退出,不影响下面的流水线主循环。
-    _start_context_jobs(_STOP)
+    # 它自己出错只会让自己退出,不影响下面的流水线主循环。停机时要等它交回手上的行,所以留着句柄。
+    context_thread = _start_context_jobs(_STOP)
 
     active: list[dict] = []
     last_zombie_scan = 0.0
@@ -246,6 +265,7 @@ def main() -> None:
             for a in active:
                 a["thread"].join(timeout=2)
             active = [a for a in active if a["thread"].is_alive()]
+    _wait_context_jobs(context_thread)
     logger.info("[worker] 退出")
 
 
