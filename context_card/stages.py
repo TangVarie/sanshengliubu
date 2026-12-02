@@ -217,10 +217,10 @@ class Prepared:
 
 
 def stage0(job: JobInput) -> Prepared:
-    """去控制字符 + 切段 + 围栏 + 比对索引。超出 40k 的部分不进模型(deskcore 入库时已卡,
-    这里兜底)。发给模型的是原字形; 引文核对用比对键(全半角、空白、标点差异不算错, 数字和数字符号算)。"""
-    materials = checks.tidy_text(job.materials)
-    raw_parts = checks.split_parts(materials, job.parts_meta)
+    """切段 + 逐段去控制字符 + 围栏 + 比对索引。超出 40k 的部分不进模型(deskcore 入库时已卡,
+    这里兜底)。发给模型的是原字形; 引文核对用比对键(全半角、空白、标点差异不算错, 数字和数字符号算)。
+    先切后 tidy: parts 的 offset / chars 量的是库里原样的 materials, 先删零宽字符、并 CRLF 就对不上了。"""
+    raw_parts = checks.split_parts(job.materials, job.parts_meta)
     parts: list[str] = []
     budget = checks.MAX_MATERIALS_CHARS
     truncated = False
