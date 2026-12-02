@@ -10,7 +10,7 @@ KIMI_ASSIST_TIMEOUT_SECONDS(120s, 给页面上等着的人用), 也没法传 thi
              请求, 重试由 stages 来做 —— 每一次都单独记账(超时按最坏情况扣预算), 日志只有类别。
              anthropic SDK 自己默认还会悄悄重试 2 次(超时、连接错误、408/409/429、5xx 都算), 那几次既不进账本,
              墙钟上限到了以后还会在后台线程里接着发 —— 所以客户端一律 with_options(max_retries=0)。
-  · 墙钟上限 与 kimi_client 相同的 ThreadPoolExecutor 硬上限
+  · 墙钟上限 与 kimi_client 相同的硬上限, 但请求跑在自己起的 daemon 线程里(不用 ThreadPoolExecutor, 停机不 join 它)
   · JSON     由 stages 用 kimi_client._extract_json 解析, 从不修补截断
 
 异常只抛 LLMError, 它的 message 只有类别码 —— 厂商的报错正文可能回显请求内容,
@@ -41,6 +41,8 @@ _BALANCE_MARKERS = (
 
 # Kimi 端点若不认 thinking={"type":"disabled"}, 第一次 400 之后整个进程都不再发。
 _THINKING_REJECTED = threading.Event()
+# 墙钟上限 = 单次请求超时 + 这么多秒。
+_DEADLINE_SLACK_SECONDS = 60.0
 
 FAILURE_CLASSES = (
     "content_filter", "balance", "auth", "not_configured", "timeout", "bad_request", "vendor_error",
@@ -131,19 +133,26 @@ class VendorLLM:
 
         def _with_deadline(with_thinking: bool):
             # 同 kimi_client._call_kimi_raw: httpx 分阶段超时挡不住上行慢滴, 再包一层墙钟。
-            from concurrent.futures import ThreadPoolExecutor
-            from concurrent.futures import TimeoutError as _FutTimeout
+            # 不用 ThreadPoolExecutor: 解释器退出时 concurrent.futures 会 join 它登记过的每个工作线程
+            # (shutdown(wait=False) 和 daemon 都挡不住), 停机时卡在请求里的线程会把进程拖到被强杀。
+            # 自己起 daemon 线程, 到点放手, 线程留给底层 socket 超时自然回收。
+            box: dict[str, Any] = {}
+            done = threading.Event()
 
-            deadline = self.timeout + 60.0
-            pool = ThreadPoolExecutor(max_workers=1)
-            try:
-                fut = pool.submit(_request, with_thinking)
+            def _run() -> None:
                 try:
-                    return fut.result(timeout=deadline)
-                except _FutTimeout:
-                    raise TimeoutError("context_card call wall-clock deadline (timed out)") from None
-            finally:
-                pool.shutdown(wait=False)
+                    box["resp"] = _request(with_thinking)
+                except BaseException as exc:  # noqa: BLE001 — 原样交回调用方, classify 看异常类型
+                    box["exc"] = exc
+                finally:
+                    done.set()
+
+            threading.Thread(target=_run, name="context-card-request", daemon=True).start()
+            if not done.wait(self.timeout + _DEADLINE_SLACK_SECONDS):
+                raise TimeoutError("context_card call wall-clock deadline (timed out)")
+            if "exc" in box:
+                raise box["exc"]
+            return box["resp"]
 
         try:
             try:
