@@ -16,7 +16,7 @@ sha256 = ``CONTEXT_SHA256``(tests/test_context_card.py 钉着, 改一个字节�
 
 from context_card.desk_contract import context
 
-AW_COMMIT = "a13e038"
-CONTEXT_SHA256 = "6dd707f2e087af963d00650379e93f345d61896e196ad3df75a64e355cf61780"
+AW_COMMIT = "1dc2485"
+CONTEXT_SHA256 = "0c2904a931a47732fbbf367ca766f7a09d575fb32bca374092ea3a04014d120a"
 
 __all__ = ["context", "AW_COMMIT", "CONTEXT_SHA256"]
