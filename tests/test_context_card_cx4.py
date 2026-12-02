@@ -49,10 +49,12 @@ def test_blocked_request_times_out_at_deadline_on_an_unregistered_daemon_thread(
     from context_card import llm as llm_mod
 
     gate = threading.Event()
+    entered = threading.Event()
     where: list[threading.Thread] = []
 
     def create(**kw):
         where.append(threading.current_thread())
+        entered.set()
         gate.wait()                                   # 一直不回(慢滴): 测试结束才放行
         return _Resp("{}")
 
@@ -66,6 +68,7 @@ def test_blocked_request_times_out_at_deadline_on_an_unregistered_daemon_thread(
                 stage="zhongshu", model=PRIMARY_MODEL, system="s", user="u", max_tokens=10)
         elapsed = time.monotonic() - t0
         assert [t for t in cft._threads_queues if t not in before] == []   # 没进解释器退出时的 join 名单
+        assert entered.wait(5)                                              # 机器再慢, 请求线程也已经起来了
         (req,) = where
         assert req is not threading.current_thread() and req.daemon and req.is_alive()
         assert 0.25 <= elapsed < 3                                          # 到点就放手, 不等请求

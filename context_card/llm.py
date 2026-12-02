@@ -135,7 +135,7 @@ class VendorLLM:
             # 同 kimi_client._call_kimi_raw: httpx 分阶段超时挡不住上行慢滴, 再包一层墙钟。
             # 不用 ThreadPoolExecutor: 解释器退出时 concurrent.futures 会 join 它登记过的每个工作线程
             # (shutdown(wait=False) 和 daemon 都挡不住), 停机时卡在请求里的线程会把进程拖到被强杀。
-            # 自己起 daemon 线程, 到点放手, 线程留给底层 socket 超时自然回收。
+            # 自己起 daemon 线程, 到点放手。慢滴时这个线程可能一直不结束, 但它是 daemon, 不挡进程退出。
             box: dict[str, Any] = {}
             done = threading.Event()
 
