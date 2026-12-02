@@ -10,7 +10,8 @@ D1(太子之后):
     数字两头要完整: 从数字中间开始或在数字中间结束的引文不收(「119元」截成「19元」、「15mg」截成「1」)。
   · 找到以后存进卡的是**资料里那一段原文**(规范空白), 不是模型抄的样子。
   · ≥6 字、≤120 字、不带省略号; 紧挨在前面的不是否定词(「不能治愈」不许截成「能治愈」)。
-  · 摘录文字里的数字(阿拉伯数字整串、中文数字整串、带单位的量)必须在它自己的 quote 里; 文字要被 quote
+  · 摘录文字里的数字(阿拉伯数字整串、中文数字整串、带单位的量)必须在它自己的 quote 里, 方向也要一样
+    (「<1%」不能写成「>1%」或「1%」, 自由文字按卡上事实的 quote 同样核); 文字要被 quote
     撑得住(字二元组重合度), 也不能把 quote 的否定去掉或加上; 命中注入的整条丢。
   · 定品类。
 D2(中书之后, 修订之后再跑一次):
@@ -395,15 +396,101 @@ def cn_runs(s: Any) -> set[str]:
     return set(_CN_RUN_RE.findall(clean_text(s)))
 
 
+# 数的方向。「<1%」改成「>1%」、「低于1%」改成「高于1%」、「-5℃」改成「5℃」: 数字串和带单位的量都还在出处里,
+# 意思反了。每个阿拉伯数字串记一个方向: 紧挨在前面的比较号 / ± / 负号, 前面的方向词, 后面(隔着不超过 3 个字的
+# 单位)的「以下 / 以内 / 以上」。「+」不算方向; 两个数之间(或「3天-5天」这样数 + 单位之后)的「-」是范围号。
+_LT_SIGNS = frozenset("<≤≦≯")
+_GT_SIGNS = frozenset(">≥≧≮")
+_MINUS_SIGNS = frozenset("-−")
+# 前面紧挨着「不 / 没 / 未 / 没有」就反过来(「不超过」= lt,「不低于」= gt);「不仅高于」不算。
+_DIR_BEFORE = {"低于": "lt", "少于": "lt", "小于": "lt", "高于": "gt", "多于": "gt", "大于": "gt", "超过": "gt"}
+_DIR_BEFORE_FIXED = {"不到": "lt", "不足": "lt", "至多": "lt", "最多": "lt", "至少": "gt", "最少": "gt", "零下": "neg"}
+_DIR_NEGATED = ("没有", "不", "没", "未")
+_DIR_FLIP = {"lt": "gt", "gt": "lt"}
+_DIR_AFTER = {"以下": "lt", "以内": "lt", "以上": "gt"}
+_PCT = {"%": "%", "٪": "%", "‰": "‰", "‱": "‱"}
+_UNIT_GAP = 3
+
+
+def _unit_char(c: str) -> bool:
+    return c.isalpha() or c in _PCT or c == "°"
+
+
+def _range_dash(before: str) -> bool:
+    """「-」前面是数字或拉丁字母(「1-2」「B-12」), 或者是一个数 + 不超过 3 个字的单位(「3天-5天」「1%-2%」):
+    是范围号 / 连字符, 不是负号。"""
+    h = before.rstrip()
+    c = h[-1:]
+    if c.isdigit() or (c.isascii() and c.isalpha()):
+        return True
+    for c in reversed(h[-(_UNIT_GAP + 1):]):
+        if c.isdigit():
+            return True
+        if not _unit_char(c):
+            return False
+    return False
+
+
+def _direction(t: str, a: int, b: int) -> str:
+    """t[a:b] 这个数的方向: "" / lt / gt / pm / neg, 几个都有就用 + 连起来(「零下5℃以下」= lt+neg)。"""
+    marks: set[str] = set()
+    head = t[:a]
+    if head[-1:] in _MINUS_SIGNS:
+        if not _range_dash(head[:-1]):
+            marks.add("neg")
+        head = head[:-1]
+    head = head.rstrip()
+    if head[-1:] == "=" and head[:-1].rstrip()[-1:] in _LT_SIGNS | _GT_SIGNS:   # <= >=
+        head = head[:-1].rstrip()
+    for signs, mark in ((_LT_SIGNS, "lt"), (_GT_SIGNS, "gt"), (frozenset("±"), "pm")):
+        if head[-1:] in signs:
+            marks.add(mark)
+            head = head[:-1].rstrip()
+            break
+    fixed = next((m for w, m in _DIR_BEFORE_FIXED.items() if head.endswith(w)), None)
+    if fixed:
+        marks.add(fixed)
+    else:
+        for w, m in _DIR_BEFORE.items():
+            if head.endswith(w):
+                marks.add(_DIR_FLIP[m] if head[:-len(w)].endswith(_DIR_NEGATED) else m)
+                break
+    tail = _WS_RE.sub("", t[b:b + 16])
+    tail = tail[1:] if tail[:1] in _PCT else tail
+    for k in range(_UNIT_GAP + 1):
+        after = next((m for w, m in _DIR_AFTER.items() if tail.startswith(w, k)), None)
+        if after:
+            marks.add(after)
+            break
+        if k >= len(tail) or not _unit_char(tail[k]):
+            break
+    return "+".join(sorted(marks))
+
+
+def number_marks(s: Any) -> set[tuple[str, str, str]]:
+    """{(数字串, 紧跟的 % / ‰ / ‱ 或空, 方向)}: 每个阿拉伯数字串(digit_runs 的写法)一条。"""
+    t = clean_text(s)
+    out: set[tuple[str, str, str]] = set()
+    for m in _DIGIT_RE.finditer(t):
+        pct = _PCT.get(_WS_RE.sub("", t[m.end():m.end() + 8])[:1], "")
+        out.add((m.group().replace(",", ""), pct, _direction(t, m.start(), m.end())))
+    return out
+
+
 def unsupported_numbers(s: Any, sources: Iterable[Any], *, strict: bool = False) -> set[str]:
-    """s 里出处不够的数: 阿拉伯数字串(unsupported_digits 的两条规则)、带单位的量(写作台的规则),
-    strict=True 时再加中文数字串(整串)。返回不够的那几个(只当集合用: 空 = 都有出处)。"""
+    """s 里出处不够的数: 阿拉伯数字串(unsupported_digits 的两条规则)、带单位的量(写作台的规则)、
+    数的方向(number_marks: 每个 (数, %/‰, 方向) 都要在出处里有一样的 ——「<1%」可以说成「低于1%」「1%以下」,
+    不能说成「1%」「>1%」), strict=True 时再加中文数字串(整串)。返回不够的那几个(只当集合用: 空 = 都有出处)。"""
     srcs = [str(x or "") for x in sources]
     bad = unsupported_digits(s, srcs)
     have: set[tuple[int, str]] = set()
     for x in srcs:
         have |= quantities(x)
     bad |= {f"{n}{unit}" for n, unit in quantities(s) - have}
+    marks: set[tuple[str, str, str]] = set()
+    for x in srcs:
+        marks |= number_marks(x)
+    bad |= {f"{d}:{n}{pct}" for n, pct, d in number_marks(s) - marks}
     if strict:
         allowed: set[str] = set()
         for x in srcs:
