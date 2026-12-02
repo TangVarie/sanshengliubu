@@ -27,6 +27,7 @@ worker 等它(有上限)再退出。
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -44,10 +45,20 @@ HEARTBEAT_SECONDS = 60
 REFUND_SLACK = 2
 # 停机时心跳线程先等这么久(这一单也许马上就写回了), 还没写回就自己把行交回去。
 STOP_GRACE_SECONDS = 3.0
+# 放回 pending 撞了 024「一个项目一行 pending」的唯一索引 = Postgres 23505。postgrest 的 APIError 把它放在 exc.code,
+# str(exc) 是原始错误 dict 的文本; 也认只剩报错文字的。
+_UNIQUE_VIOLATION = re.compile(r"""['"]code['"]\s*:\s*['"]?23505\b|duplicate key value violates unique constraint""")
 
 
 def _id8(v: Any) -> str:
     return str(v or "")[:8]
+
+
+def _unique_violation(exc: BaseException) -> bool:
+    """写库异常是不是撞了唯一索引。只有它才说明写作台开了新的一版; 超时、断网、别的约束都不算。"""
+    if str(getattr(exc, "code", "") or "") == "23505":
+        return True
+    return bool(_UNIQUE_VIOLATION.search(str(exc)))
 
 
 def _utcnow() -> datetime:
@@ -260,9 +271,9 @@ class ContextRunner:
             to, cls = "failed", "stale"
         try:
             ok = self.store.reclaim(row, cutoff, to_status=to, error_class=cls)
-        except Exception:
-            if to != "pending":
-                raise
+        except Exception as exc:
+            if to != "pending" or not _unique_violation(exc):
+                raise                       # 超时 / 断网: 这一行跳过, 下一轮扫描再回收
             # 放回 pending 撞了「一个项目一行 pending」的唯一索引: 写作台刚开了新的一版
             to, cls = "failed", "superseded"
             ok = self.store.reclaim(row, cutoff, to_status=to, error_class=cls)
@@ -329,7 +340,8 @@ class ContextRunner:
 
     def _release_on_stop(self, row: dict, token: str, run: dict) -> str | None:
         """worker 停机、这一单还卡在模型请求里: 把行交回去(带令牌的 CAS)。没有更新的一版 → pending(stopping),
-        这一次认领退还(run.refunded + 1); 有 → failed(superseded); 放回 pending 撞了唯一索引 → failed(superseded)。
+        这一次认领退还(run.refunded + 1); 有 → failed(superseded); 放回 pending 撞了唯一索引 → failed(superseded);
+        别的写库错误照抛(行还是 building, 留给僵尸回收)。
         回交回去的状态; CAS 落空(这一单刚好自己写回了)回 None。"""
         now = self.clock().isoformat()
         fields = ({"status": "failed", "run": run, "error_class": "superseded", "heartbeat_at": now}
@@ -337,9 +349,9 @@ class ContextRunner:
                   {"status": "pending", "run": run, "error_class": "stopping", "heartbeat_at": now})
         try:
             won = self.store.finish(row["id"], token, fields)
-        except Exception:
-            if fields["status"] != "pending":
-                raise
+        except Exception as exc:
+            if fields["status"] != "pending" or not _unique_violation(exc):
+                raise                       # 超时 / 断网: 心跳线程记一行, 留给僵尸回收
             fields = {"status": "failed", "run": run, "error_class": "superseded", "heartbeat_at": now}
             won = self.store.finish(row["id"], token, fields)
         if not won:
@@ -388,7 +400,8 @@ class ContextRunner:
         try:
             won = self.store.finish(row["id"], token, fields)
         except Exception as exc:  # noqa: BLE001
-            if fields["status"] != "pending":
+            if fields["status"] != "pending" or not _unique_violation(exc):
+                # 超时 / 断网: 行还是 building(或其实已经写进去了), 留给僵尸回收; 不标 superseded, 剩下的重试还在。
                 logger.warning("[context] row=%s 写回失败(%s), 留给僵尸回收", _id8(row["id"]), type(exc).__name__)
                 return "lost"
             # 放回 pending 撞了「一个项目一行 pending」: 写作台刚开了新的一版。这一版就此作罢。
