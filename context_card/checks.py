@@ -10,8 +10,8 @@ D1(太子之后):
     数字两头要完整: 从数字中间开始或在数字中间结束的引文不收(「119元」截成「19元」、「15mg」截成「1」)。
   · 找到以后存进卡的是**资料里那一段原文**(规范空白), 不是模型抄的样子。
   · ≥6 字、≤120 字、不带省略号; 紧挨在前面的不是否定词(「不能治愈」不许截成「能治愈」)。
-  · 摘录文字里的数字(阿拉伯数字整串、中文数字整串、带单位的量)必须在它自己的 quote 里, 方向也要一样
-    (「<1%」不能写成「>1%」或「1%」, 自由文字按卡上事实的 quote 同样核); 文字要被 quote
+  · 摘录文字里的数字(阿拉伯数字整串、中文数字整串、带单位的量)必须在它自己的 quote 里, 旁边的比较号 / 负号 / % 也要
+    对得上(「<1%」不能写成「>1%」或「1%」, 自由文字按卡上事实的 quote 同样核; 见 unsupported_marks); 文字要被 quote
     撑得住(字二元组重合度), 也不能把 quote 的否定去掉或加上; 命中注入的整条丢。
   · 定品类。
 D2(中书之后, 修订之后再跑一次):
@@ -396,110 +396,144 @@ def cn_runs(s: Any) -> set[str]:
     return set(_CN_RUN_RE.findall(clean_text(s)))
 
 
-# 数的方向。「<1%」改成「>1%」、「低于1%」改成「高于1%」、「-5℃」改成「5℃」: 数字串和带单位的量都还在出处里,
-# 意思反了。每个阿拉伯数字串记一个方向: 紧挨在前面的比较号 / ± / 负号, 前面的方向词, 后面(隔着不超过 4 个字的
-# 单位)的「以下 / 以内 / 以上」。「+」不算方向; 两个数之间(或「3天-5天」这样数 + 单位之后)的「-」是范围号。
+# 数旁边的符号(Codex 12-02)。「<1%」改成「>1%」、「-5℃」改成「5℃」、「1%」改成「1‰」: 数字串和带单位的量都还在出处里,
+# 意思变了。只核紧挨着数的符号: 前面的比较号 / ±(中间可以隔空白和货币号「<¥20」)、负号, 后面的 % ‰ ‱。
+# 文字说的方向(低于 / 超过 / 以下…)代码不猜 —— 词表补不全, 补了又会把正常的改写当错删掉(12-02 两轮复审都撞上了), 交给门下
+# 复核。只有一种情形看词: 一边有比较号、另一边没有, 这时另一边要在数旁边用同方向的常见说法(「<1%」→「低于1%」「1%以下」)。
 _LT_SIGNS = frozenset("<≤≦≯⩽")
 _GT_SIGNS = frozenset(">≥≧≮⩾")
-_MINUS_SIGNS = frozenset("-−–—")
-# 前面紧挨着「不 / 没 / 未 / 没有」就反过来(「不超过」= lt,「不低于」= gt);「不仅高于」不算。
-_DIR_BEFORE = {"低于": "lt", "少于": "lt", "小于": "lt", "高于": "gt", "多于": "gt", "大于": "gt", "超过": "gt"}
-_DIR_BEFORE_FIXED = {"不到": "lt", "不足": "lt", "至多": "lt", "最多": "lt", "至少": "gt", "最少": "gt", "零下": "neg", "负": "neg"}
-_DIR_NEGATED = ("没有", "不", "没", "未")
-_DIR_FLIP = {"lt": "gt", "gt": "lt"}
-# 「比普通可乐低30%」「降低30%」: 紧挨着数的单字比较词, 上面两张表都没认出来时才看(「不高于」这类先按词表)。
-_DIR_BEFORE_ADJ = {"低": "lt", "少": "lt", "高": "gt", "多": "gt"}
-# 「小于等于」「低于或等于」: 去掉尾巴的「(或)等于」再认前面的词, 和「小于」同一个方向(严格 / 不严格不分)。
-_DIR_INCLUSIVE = ("或等于", "等于")
-_DIR_AFTER = {"以下": "lt", "以内": "lt", "以上": "gt"}
-# 「18周岁(含)以下」「100元及以上」: 单位和「以下 / 以上」之间可以夹这几样。
-_DIR_AFTER_SKIP = ("(含)", "含", "及")
+_MINUS_SIGNS = frozenset("-−–")         # NFKC 后全角「－」和「﹣」也是「-」; 破折号「—」「——」不算(中文里是标点)
+_CURRENCY = frozenset("¥$€£")           # NFKC 后「￥」是「¥」
 _PCT = {"%": "%", "٪": "%", "‰": "‰", "‱": "‱"}
-_UNIT_GAP = 4
+_RANGE_MARKS = ("~", "-", "−", "至", "到")  # 「1%~2%」写成「1~2%」: 前一个数跟着后一个数的 %
+_CLAUSE_END = frozenset("。！？!?；;\n")
+_UNIT_GAP = 3
+# 日期 / 时长的单位: 「11月25日-12月7日」「3个月-1年」两头的单位不一样, 也是范围
+_CALENDAR_UNITS = frozenset("年月日号天周时点分秒")
+# 只在「一边有比较号、另一边没有」时用来认同方向的说法; 长的先认(「不超过」先于「超过」)
+_CMP_WORDS_BEFORE = sorted(
+    [(w, "lt") for w in ("小于或等于", "低于或等于", "小于等于", "不超过", "不高于", "不大于", "不多于", "低于", "小于",
+                         "少于", "不到", "不足", "至多", "最多")]
+    + [(w, "gt") for w in ("大于或等于", "高于或等于", "大于等于", "不低于", "不少于", "不小于", "高于", "大于", "多于",
+                           "超过", "至少", "最少")]
+    + [("正负", "pm")], key=lambda x: -len(x[0]))
+_CMP_WORDS_AFTER = (("以下", "lt"), ("以内", "lt"), ("之内", "lt"), ("以上", "gt"))
+_CMP_NEGATORS = ("不宜", "不得", "不能", "不可", "不会", "不要", "禁止", "请勿", "切勿", "不", "没", "未", "勿", "别")
+_CMP_FLIP = {"lt": "gt", "gt": "lt", "pm": "pm"}
 
 
 def _unit_char(c: str) -> bool:
     return c.isalpha() or c in _PCT or c == "°"
 
 
-def _range_dash(before: str, after: str = "") -> bool:
-    """「-」前面是数字或拉丁字母(「1-2」「B-12」), 或者是一个数 + 不超过 4 个字的单位、而且下一个数后面跟着同一个
-    单位(「3天-5天」「1%-2%」): 是范围号 / 连字符, 不是负号。「2023年同比-12%」「气温-5℃」里前面的字不是
-    下一个数的单位, 是负号。"""
-    h = before.rstrip()
-    c = h[-1:]
+def _range_dash(before: str, after: str) -> bool:
+    """紧挨着数的「-」是范围号 / 连字符(不是负号): 前面是数字或拉丁字母(「1-2」「B-12」「9:00-18:00」), 或者前面是一个数 +
+    不超过 3 个字的单位、而后一个数跟着同一个单位(「3天-5天」「1%-2%」)或者两头都是日期 / 时长的单位(「11月25日-12月7日」
+    「3个月-1年」)。前面是空白或句子开头的(「Q3 -5%」)、前面的字不是这样的单位的(「同比-12%」「1月气温-5℃」)是负号。"""
+    if not before:
+        return False
+    c = before[-1]
     if c.isdigit() or (c.isascii() and c.isalpha()):
         return True
     unit = ""
-    for c in reversed(h[-(_UNIT_GAP + 1):]):
+    for c in reversed(before[-(_UNIT_GAP + 1):]):
         if c.isdigit():
-            if not unit:
-                return False
-            m = _DIGIT_RE.match(after.lstrip())
-            return bool(m) and after.lstrip()[m.end():].lstrip().startswith(unit)
+            m = _DIGIT_RE.match(after)
+            nxt = after[m.end():m.end() + _UNIT_GAP].lstrip() if m else ""
+            return bool(unit) and (nxt.startswith(unit)
+                                   or (unit[-1] in _CALENDAR_UNITS and any(ch in _CALENDAR_UNITS for ch in nxt[:2])))
         if not _unit_char(c):
             return False
         unit = c + unit
     return False
 
 
-def _direction(t: str, a: int, b: int) -> str:
-    """t[a:b] 这个数的方向: "" / lt / gt / pm / neg, 几个都有就用 + 连起来(「零下5℃以下」= lt+neg)。"""
-    marks: set[str] = set()
-    head = t[:a]
-    if head[-1:] in _MINUS_SIGNS:
-        if not _range_dash(head[:-1], t[a:]):
-            marks.add("neg")
-        head = head[:-1]
-    head = head.rstrip()
-    if head[-1:] == "=" and head[:-1].rstrip()[-1:] in _LT_SIGNS | _GT_SIGNS:   # <= >=
-        head = head[:-1].rstrip()
-    for signs, mark in ((_LT_SIGNS, "lt"), (_GT_SIGNS, "gt"), (frozenset("±"), "pm")):
-        if head[-1:] in signs:
-            marks.add(mark)
-            head = head[:-1].rstrip()
-            break
-    for tail_w in _DIR_INCLUSIVE:
-        if head.endswith(tail_w) and any(head[:-len(tail_w)].endswith(w) for w in _DIR_BEFORE):
-            head = head[:-len(tail_w)]
-            break
-    fixed = next((m for w, m in _DIR_BEFORE_FIXED.items() if head.endswith(w)), None)
-    if fixed:
-        marks.add(fixed)
-    else:
-        word = next(((w, m) for w, m in _DIR_BEFORE.items() if head.endswith(w)), None)
-        if word is None and head[-1:] in _DIR_BEFORE_ADJ:
-            word = (head[-1:], _DIR_BEFORE_ADJ[head[-1:]])
-        if word:
-            w, m = word
-            marks.add(_DIR_FLIP[m] if head[:-len(w)].endswith(_DIR_NEGATED) else m)
-    tail = _WS_RE.sub("", t[b:b + 16])
-    tail = tail[1:] if tail[:1] in _PCT else tail
-    for k in range(_UNIT_GAP + 1):
-        at = k
-        for skip in _DIR_AFTER_SKIP:
-            if tail.startswith(skip, at):
-                at += len(skip)
+def _cmp_word(head: str, tail: str) -> str:
+    """数前面 / 后面同方向的常见说法 → lt / gt / pm / ""。前面的词前头有否定(「不宜超过」)就反过来。"""
+    for w, cls in _CMP_WORDS_BEFORE:
+        if head.endswith(w):
+            rest = head[:-len(w)]
+            return _CMP_FLIP[cls] if rest.endswith(_CMP_NEGATORS) else cls
+    k = 0
+    if tail[:1] in _PCT:
+        k = 1
+    for _ in range(_UNIT_GAP + 1):
+        for skip in ("(含)", "含", "及"):
+            if tail.startswith(skip, k):
+                k += len(skip)
                 break
-        after = next((m for w, m in _DIR_AFTER.items() if tail.startswith(w, at)), None)
-        if after:
-            marks.add(after)
-            break
+        for w, cls in _CMP_WORDS_AFTER:
+            if tail.startswith(w, k):
+                return cls
         if k >= len(tail) or not _unit_char(tail[k]):
             break
-    return "+".join(sorted(marks))
+        k += 1
+    return ""
 
 
-def number_marks(s: Any) -> set[tuple[str, str]]:
-    """{(数字串, 方向)}: 每个阿拉伯数字串(digit_runs 的写法)一条。% 和单位不在这里比(带单位的量那条规则管 %),
-    「1%~2%」写成「1~2%」照样核得上。"""
+def _number_mark(t: str, a: int, b: int) -> tuple[str, str, str, str]:
+    """t[a:b] 这个数旁边的符号: (负号 neg / "", 比较号 lt / gt / pm / "", 同方向的说法 lt / gt / pm / "", % ‰ ‱ / "")。
+    只看这个数所在的分句(句号、问号、分号、换行为界), 和 drop_clauses 一刀一刀删的时候看到的一样。"""
+    lo = max((i for i in range(a) if t[i] in _CLAUSE_END), default=-1) + 1
+    hi = next((i for i in range(b, len(t)) if t[i] in _CLAUSE_END), len(t))
+    head, tail = t[lo:a], t[b:hi]
+    sign = cmp_sym = ""
+    if head.endswith("+/-"):
+        cmp_sym, head = "pm", head[:-3]
+    elif head[-1:] in _MINUS_SIGNS:
+        if not _range_dash(head[:-1], t[a:hi]):
+            sign = "neg"
+        head = head[:-1]
+    h = head
+    while h and (h[-1] in _CURRENCY or h[-1].isspace()):
+        h = h[:-1]
+    if h.endswith("=") and h[:-1].rstrip()[-1:] in _LT_SIGNS | _GT_SIGNS:            # <= >=
+        h = h[:-1].rstrip()
+    if not cmp_sym:
+        cmp_sym = ("lt" if h[-1:] in _LT_SIGNS else "gt" if h[-1:] in _GT_SIGNS else "pm" if h[-1:] == "±" else "")
+    tl = _WS_RE.sub("", tail)
+    pct = _PCT.get(tl[:1], "")
+    if not pct:
+        for mark in _RANGE_MARKS:
+            if tl.startswith(mark):
+                m = _DIGIT_RE.match(tl[len(mark):])
+                if m:
+                    pct = _PCT.get(tl[len(mark) + m.end():][:1], "")
+                break
+    return sign, cmp_sym, _cmp_word(h, tl), pct
+
+
+def number_marks(s: Any) -> list[tuple[str, tuple[str, str, str, str]]]:
+    """[(数字串, 旁边的符号)]: 每个阿拉伯数字串(digit_runs 的写法)一条, 见 _number_mark。"""
     t = clean_text(s)
-    return {(m.group().replace(",", ""), _direction(t, m.start(), m.end())) for m in _DIGIT_RE.finditer(t)}
+    return [(m.group().replace(",", ""), _number_mark(t, m.start(), m.end())) for m in _DIGIT_RE.finditer(t)]
+
+
+def _marks_agree(x: tuple[str, str, str, str], y: tuple[str, str, str, str]) -> bool:
+    """同一个数, 负号和 % ‰ ‱ 要一样; 比较号: 两边都没有就不比(文字的方向不猜), 有一边有就要同方向(另一边可以是常见说法)。"""
+    if x[0] != y[0] or x[3] != y[3]:
+        return False
+    if not x[1] and not y[1]:
+        return True
+    return (x[1] or x[2]) == (y[1] or y[2])
+
+
+def unsupported_marks(s: Any, sources: Iterable[Any]) -> set[str]:
+    """s 里旁边的符号在出处里对不上的数: 同一个数在出处里要有一处符号对得上(_marks_agree)。"""
+    have: dict[str, list[tuple[str, str, str, str]]] = {}
+    for x in sources:
+        for n, mk in number_marks(x):
+            have.setdefault(n, []).append(mk)
+    bad: set[str] = set()
+    for n, mk in number_marks(s):
+        if n in have and not any(_marks_agree(mk, other) for other in have[n]):
+            bad.add(f"{'/'.join(p for p in mk if p) or 'plain'}:{n}")
+    return bad
 
 
 def unsupported_numbers(s: Any, sources: Iterable[Any], *, strict: bool = False) -> set[str]:
     """s 里出处不够的数: 阿拉伯数字串(unsupported_digits 的两条规则)、带单位的量(写作台的规则)、
-    数的方向(number_marks: 每个 (数, %/‰, 方向) 都要在出处里有一样的 ——「<1%」可以说成「低于1%」「1%以下」,
+    数旁边的符号(unsupported_marks: 比较号、负号、% ‰ ‱ 要和出处里同一个数对得上 ——「<1%」可以说成「低于1%」「1%以下」,
     不能说成「1%」「>1%」), strict=True 时再加中文数字串(整串)。返回不够的那几个(只当集合用: 空 = 都有出处)。"""
     srcs = [str(x or "") for x in sources]
     bad = unsupported_digits(s, srcs)
@@ -507,10 +541,7 @@ def unsupported_numbers(s: Any, sources: Iterable[Any], *, strict: bool = False)
     for x in srcs:
         have |= quantities(x)
     bad |= {f"{n}{unit}" for n, unit in quantities(s) - have}
-    marks: set[tuple[str, str]] = set()
-    for x in srcs:
-        marks |= number_marks(x)
-    bad |= {f"{d}:{n}" for n, d in number_marks(s) - marks}
+    bad |= unsupported_marks(s, srcs)
     if strict:
         allowed: set[str] = set()
         for x in srcs:
