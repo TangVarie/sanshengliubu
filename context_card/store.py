@@ -11,10 +11,9 @@ Accept-Profile —— 在主线程还在读写 public.pipeline_runs 时, 那等�
   materials, parts(jsonb), direction, materials_sha, card(jsonb), review(jsonb),
   run(jsonb), attempts, claimed_at, heartbeat_at, error_class, created_at, ready_at
 可选列(启动时探测, 有就用, 没有不报错): claimable_at(024 有, NOT NULL: 最后一段进来 + 90 秒; 认领的 CAS
-也带上它)、not_before / updated_at(防抖的旧写法)、hints(jsonb, 品类线索 {"tv": TV 品类词, "basis": "map"|"brand"},
-由写作台 insert_context_part 写: 先 tv_project_map, 再品牌表 priors.EXT_CATEGORY_BY_PROJECT 经 TV 别名。
-这一列要写作台 PR-A 在 024 里加上(024 还没在生产跑过, 加列不多一个迁移); 加上之前读到的是空,
-品类的「品牌表」这一档就跳过, 见 docs/context-card.md)。
+也带上它)、not_before / updated_at(防抖的旧写法)、hints(jsonb 对象, 品类线索 {"tv": TV 品类词, "basis": "brand"},
+由写作台 insert_context_part 按品牌表写; 写作台 a13e038 在 024 里加上了。TV 映射那一档本仓自己读 tv_project_map,
+比这一列优先; 读到空就跳过品牌表这一档, 见 docs/context-card.md)。
 
 024 的两条部分唯一索引: 一个项目最多一行 pending、最多一行 building。写作台**从不碰** building 行:
 整理中又贴来一段, 它开新的一版(version+1, pending, 带上旧版的资料)。所以本仓:

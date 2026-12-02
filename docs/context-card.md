@@ -134,11 +134,11 @@ worker 收到 SIGTERM: 主循环不再认领; 背景卡线程手上有行时, �
 - `parts`: 每段 `{sha, chars, offset, …}`, `materials` = 各段按 `"\n\n"` 拼接; 本仓按 offset 切回各段。
 - `claimable_at`(024 有, NOT NULL)参与防抖, 认领的 CAS 也带上它(`claimable_at <= now`, 024 文件头写的条件):
   读完队列到认领之间写作台又并进一段、把它往后推了 90 秒, 这次认领就落空; `not_before` / `updated_at` 有也用。
-- `hints` 列(jsonb `{"tv": TV 品类词, "basis": "map"|"brand"}`): 要写作台 PR-A 在 024(和 000_baseline 的同一张表)
-  里加上, `insert_context_part` 开新版 / 并入时写(先 `tv_project_map`, 再品牌表 `priors.EXT_CATEGORY_BY_PROJECT`
-  经 TV 别名, 只写词表里的词)。024 还没在生产跑过, 现在加列不多一个迁移。本仓已经在读这一列(有就用,
-  `resolve_category` 认 map / brand), 不用再改; 加上之前品类的「品牌表」这一档跳过, 只剩 TV 映射和模型猜的。
-  本仓不能放客户的品牌表(公开仓)。
+- `hints` 列(jsonb 对象 `{"tv": TV 品类词, "basis": "brand"}`; 写作台 a13e038 在 024 和 000_baseline 里加上了, 只能是对象):
+  写作台的 `insert_context_part` 开新版 / 并入时写 —— 品牌表(`priors.EXT_CATEGORY_BY_PROJECT`)认出的外部品类经
+  `priors.TV_CATEGORY_BY_EXT`(照抄 TV `external_shelf_v1.json` 的 `internal_category`)换成 TV 品类词; 认不出不写。
+  TV 项目映射那一档写作台不写(`basis` 只会是 `brand`): 本仓自己读 `tv_project_map`(`store.tv_links`), 它比这一列优先。
+  `resolve_category` 也认 `basis: map`, 留着不碍事。本仓不能放客户的品牌表(公开仓)。
 - 卡片契约: `checks.validate_card` 先核本仓比写作台严的几条, 最后调写作台的 `validate` 本身(见上「写作台契约的副本」)。
   基线红线额外带 `ref`(写作台不查红线里多出来的键); `meta.mode` = `full` | `thin`。
 - `review.unresolved` 只是记录: 门下点名、修订后还在的都已经从卡上拿掉了, 写作台渲染时不用再跳。
