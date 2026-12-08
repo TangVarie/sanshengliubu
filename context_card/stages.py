@@ -564,6 +564,8 @@ def settle_issues(before: dict, after: dict, hard: list[dict]) -> list[dict]:
                 continue
             after[g] = ({"labels": [], "who": "", "triggers": []} if g == "audience"
                         else {"voice": "", "use": [], "avoid": []})
+            for lp in [k for k in removals if k.startswith(g + ".")]:   # 整组清空了, 组里排着要拿掉的项不用再拿
+                del removals[lp]                                         # (Codex 12-08: 原来下面 pop 到空列表上抛 IndexError)
             out.append({"path": p, "dropped": True})
         else:
             out.append({"path": p, "dropped": False, "why": "unknown_path"})

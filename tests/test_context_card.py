@@ -1824,6 +1824,21 @@ def test_settle_issues_whole_list_matches_kept_items_by_content():
     assert stages.settle_issues(before, after, [{"path": "tone"}]) == [] and after["tone"]["voice"] == "像同事"
 
 
+def test_settle_issues_item_and_its_whole_group_both_flagged():
+    """Codex 12-08: 门下先点 tone.use[0] 再点整个 tone, 修订后没动 —— 单项排进了待拿掉, 整组又换成空的, 拿的时候
+    IndexError, 整轮算 internal 失败重试。现在整组清空时把组里排着的项一并作废; 两种顺序、人群也一样。"""
+    before = {"tone": {"voice": "像朋友", "use": ["开盖即喝", "不挂杯"], "avoid": []},
+              "audience": {"labels": ["学生党", "宝妈"], "who": "", "triggers": ["早八"]}}
+    for hard in ([{"path": "tone.use[0]"}, {"path": "tone"}], [{"path": "tone"}, {"path": "tone.use[0]"}],
+                 [{"path": "audience.labels"}, {"path": "audience.triggers[0]"}, {"path": "audience"}]):
+        after = copy.deepcopy(before)
+        out = stages.settle_issues(before, after, hard)
+        g = hard[-1]["path"] if "." not in hard[-1]["path"] else hard[0]["path"]
+        assert {"path": g, "dropped": True} in out
+        assert after["tone"] == ({"voice": "", "use": [], "avoid": []} if g == "tone" else before["tone"])
+        assert after["audience"] == ({"labels": [], "who": "", "triggers": []} if g == "audience" else before["audience"])
+
+
 def test_conflict_numbers_must_come_from_their_own_quotes():
     ix = checks.MaterialIndex(["合成资料：首发价19.9元一组。另一份写的是首发价29.9元一组。"])
     q = {"quote_a": "首发价19.9元一组", "quote_b": "另一份写的是首发价29.9元一组"}
