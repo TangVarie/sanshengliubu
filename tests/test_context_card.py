@@ -1839,6 +1839,27 @@ def test_settle_issues_item_and_its_whole_group_both_flagged():
         assert after["audience"] == ({"labels": [], "who": "", "triggers": []} if g == "audience" else before["audience"])
 
 
+def test_settle_issues_compares_against_the_revision_before_settling():
+    """Codex 12-08: 先点 tone.voice 再点整个 tone, 修订后都没动 —— voice 刚被这里清掉, 整组就被当成模型改过了, use / avoid
+    留在卡上。现在认「改没改」一律看还没开始拿的那张; 人群(audience.who 再 audience)一样。"""
+    before = {"tone": {"voice": "像朋友", "use": ["开盖即喝"], "avoid": [{"text": "绝绝子", "why": "太水"}]},
+              "audience": {"labels": ["学生党"], "who": "赶早八的学生", "triggers": ["早八"]}}
+    for hard, g in (([{"path": "tone.voice"}, {"path": "tone"}], "tone"),
+                    ([{"path": "audience.who"}, {"path": "audience"}], "audience"),
+                    ([{"path": "tone.avoid[0]"}, {"path": "tone.voice"}, {"path": "tone"}], "tone"),
+                    ([{"path": "tone"}, {"path": "tone.avoid[0]"}, {"path": "tone.voice"}], "tone")):   # 组在前也一样记
+        after = copy.deepcopy(before)
+        out = stages.settle_issues(before, after, hard)
+        assert out == [{"path": h["path"], "dropped": True} for h in hard]
+        assert after[g] == ({"voice": "", "use": [], "avoid": []} if g == "tone"
+                            else {"labels": [], "who": "", "triggers": []})
+    after = copy.deepcopy(before)
+    after["tone"]["use"] = ["改过的说法"]                     # 模型真改了组里的东西: 整组那条不拿, voice 那条照拿
+    assert stages.settle_issues(before, after, [{"path": "tone.voice"}, {"path": "tone"}]) == [
+        {"path": "tone.voice", "dropped": True}]
+    assert after["tone"] == {"voice": "", "use": ["改过的说法"], "avoid": [{"text": "绝绝子", "why": "太水"}]}
+
+
 def test_conflict_numbers_must_come_from_their_own_quotes():
     ix = checks.MaterialIndex(["合成资料：首发价19.9元一组。另一份写的是首发价29.9元一组。"])
     q = {"quote_a": "首发价19.9元一组", "quote_b": "另一份写的是首发价29.9元一组"}

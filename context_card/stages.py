@@ -21,6 +21,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import threading
 import time
@@ -507,6 +508,10 @@ def settle_issues(before: dict, after: dict, hard: list[dict]) -> list[dict]:
     """
     out: list[dict] = []
     removals: dict[str, set[int]] = {}
+    cleared: set[str] = set()
+    # 认「改没改 / 还在不在」一律看修订后、还没开始拿的那张(rev); 拿掉只动 after。原来边拿边比: 先点 tone.voice 再点
+    # 整个 tone, voice 刚被这里清掉, 整组就被当成模型改过了, 组里别的东西留下(Codex 12-08)。
+    rev = copy.deepcopy(after)
     for issue in hard:
         p = issue["path"]
         w = _where(p)
@@ -516,7 +521,7 @@ def settle_issues(before: dict, after: dict, hard: list[dict]) -> list[dict]:
             if lb is None or not 0 <= idx < len(lb):
                 out.append({"path": p, "dropped": False, "why": "no_such_path"})
                 continue
-            la = _get_list(after, lp) or []
+            la = _get_list(rev, lp) or []
             hits = [i for i, it in enumerate(la) if _same_flagged(lp, field, lb[idx], it)]
             if lp == "red_lines" and any(isinstance(la[i], dict) and la[i].get("ref") for i in hits):
                 hits = [i for i in hits if not (isinstance(la[i], dict) and la[i].get("ref"))]
@@ -530,7 +535,7 @@ def settle_issues(before: dict, after: dict, hard: list[dict]) -> list[dict]:
             # 整个列表点名: 和单项一样按内容认 —— 修订后还留着的原项都算没改好, 拿掉; 只调了顺序、或只改了其中几项,
             # 留下的原项照样拿掉(Codex 12-08: 原来列表一变就当改好了, 倒个顺序就过)。
             lp = w[1]
-            lb, la = _get_list(before, lp) or [], _get_list(after, lp) or []
+            lb, la = _get_list(before, lp) or [], _get_list(rev, lp) or []
             kept = [i for i, it in enumerate(la) if any(_same_flagged(lp, None, b, it) for b in lb)]
             idxs = {i for i in kept if not (lp == "red_lines" and isinstance(la[i], dict) and la[i].get("ref"))}
             if idxs:
@@ -539,7 +544,7 @@ def settle_issues(before: dict, after: dict, hard: list[dict]) -> list[dict]:
             elif la and la == lb:
                 out.append({"path": p, "dropped": False, "why": "baseline"})
         elif w[0] == "scalar":
-            v = _get(after, w[1])
+            v = _get(rev, w[1])
             if not v or v != _get(before, w[1]):
                 continue
             head, _, leaf = w[1].rpartition(".")
@@ -550,7 +555,7 @@ def settle_issues(before: dict, after: dict, hard: list[dict]) -> list[dict]:
                 holder[leaf] = ""
             out.append({"path": p, "dropped": True})
         elif w[0] == "category":
-            cat = after.get("category") or {}
+            cat = rev.get("category") or {}
             if cat != before.get("category") or cat.get("tv") == checks.CATEGORY_OTHER:
                 continue
             if cat.get("basis") == "model":
@@ -560,17 +565,18 @@ def settle_issues(before: dict, after: dict, hard: list[dict]) -> list[dict]:
                 out.append({"path": p, "dropped": False, "why": "authoritative"})
         elif w[0] == "group":
             g = w[1]
-            if _canon(after.get(g)) != _canon(before.get(g)):      # 只调了里面列表的顺序不算改
+            if _canon(rev.get(g)) != _canon(before.get(g)):        # 只调了里面列表的顺序不算改
                 continue
             after[g] = ({"labels": [], "who": "", "triggers": []} if g == "audience"
                         else {"voice": "", "use": [], "avoid": []})
-            for lp in [k for k in removals if k.startswith(g + ".")]:   # 整组清空了, 组里排着要拿掉的项不用再拿
-                del removals[lp]                                         # (Codex 12-08: 原来下面 pop 到空列表上抛 IndexError)
+            cleared.add(g)
             out.append({"path": p, "dropped": True})
         else:
             out.append({"path": p, "dropped": False, "why": "unknown_path"})
     dropped_facts: set[str] = set()
     for lp, idxs in removals.items():
+        if any(lp.startswith(g + ".") for g in cleared):   # 整组清空了, 组里排着的项不用再拿(Codex 12-08: 原来 pop 到空列表上)
+            continue
         lst = _get_list(after, lp) or []
         for i in sorted(idxs, reverse=True):
             item = lst.pop(i)
