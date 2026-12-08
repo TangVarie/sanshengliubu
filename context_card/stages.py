@@ -488,6 +488,15 @@ def _same_flagged(lp: str, field: str | None, flagged: Any, item: Any) -> bool:
     return same_item and (f is None or item.get(f) == flagged.get(f))
 
 
+def _canon(x: Any) -> Any:
+    """比「改没改」用: 列表不计顺序。"""
+    if isinstance(x, dict):
+        return {k: _canon(v) for k, v in x.items()}
+    if isinstance(x, list):
+        return sorted((_canon(v) for v in x), key=lambda v: json.dumps(v, ensure_ascii=False, sort_keys=True))
+    return x
+
+
 def settle_issues(before: dict, after: dict, hard: list[dict]) -> list[dict]:
     """门下的每条硬伤: 在 after(修订后的卡; 没修订就是同一张卡)上还在的就拿掉。返回 review.unresolved。
 
@@ -518,15 +527,16 @@ def settle_issues(before: dict, after: dict, hard: list[dict]) -> list[dict]:
                 removals.setdefault(lp, set()).update(hits)
                 out.append({"path": p, "dropped": True})
         elif w[0] == "list":
+            # 整个列表点名: 和单项一样按内容认 —— 修订后还留着的原项都算没改好, 拿掉; 只调了顺序、或只改了其中几项,
+            # 留下的原项照样拿掉(Codex 12-08: 原来列表一变就当改好了, 倒个顺序就过)。
             lp = w[1]
-            la = _get_list(after, lp)
-            if not la or la != _get_list(before, lp):
-                continue
-            idxs = {i for i, x in enumerate(la) if not (lp == "red_lines" and isinstance(x, dict) and x.get("ref"))}
+            lb, la = _get_list(before, lp) or [], _get_list(after, lp) or []
+            kept = [i for i, it in enumerate(la) if any(_same_flagged(lp, None, b, it) for b in lb)]
+            idxs = {i for i in kept if not (lp == "red_lines" and isinstance(la[i], dict) and la[i].get("ref"))}
             if idxs:
                 removals.setdefault(lp, set()).update(idxs)
                 out.append({"path": p, "dropped": True})
-            else:
+            elif la and la == lb:
                 out.append({"path": p, "dropped": False, "why": "baseline"})
         elif w[0] == "scalar":
             v = _get(after, w[1])
@@ -550,7 +560,7 @@ def settle_issues(before: dict, after: dict, hard: list[dict]) -> list[dict]:
                 out.append({"path": p, "dropped": False, "why": "authoritative"})
         elif w[0] == "group":
             g = w[1]
-            if after.get(g) != before.get(g):
+            if _canon(after.get(g)) != _canon(before.get(g)):      # 只调了里面列表的顺序不算改
                 continue
             after[g] = ({"labels": [], "who": "", "triggers": []} if g == "audience"
                         else {"voice": "", "use": [], "avoid": []})

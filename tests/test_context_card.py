@@ -1784,6 +1784,46 @@ def test_settle_issues_drops_a_whole_list_left_unchanged():
     assert after["tone"]["use"] == [] and after["gaps"] == [] and after["red_lines"] == [{"rule": "基线", "ref": "AD-09"}]
 
 
+def test_settle_issues_whole_list_matches_kept_items_by_content():
+    """Codex 12-08: 整个列表点名时原来列表一变就当改好了 —— 三个方向倒个顺序, unresolved 是空的, 卡照样 ready。
+    现在按内容认: 修订后还留着的原项都拿掉, 改写了的留下; 只剩基线红线的照旧不记; 组(人群 / 调性)只调顺序也不算改。"""
+    dirs = [{"name": f"方向{i}", "angle": f"角度{i}", "fact_ids": []} for i in range(3)]
+    before = {"directions": dirs, "red_lines": [{"rule": "基线", "ref": "AD-09"}, {"rule": "客户的"}],
+              "tone": {"voice": "像朋友", "use": ["开盖即喝", "不挂杯"], "avoid": []},
+              "audience": {"labels": ["学生党", "宝妈"], "who": "", "triggers": []}}
+    after = copy.deepcopy(before)
+    after["directions"].reverse()
+    out = stages.settle_issues(before, after, [{"path": "directions"}])
+    assert out == [{"path": "directions", "dropped": True}] and after["directions"] == []
+
+    after = copy.deepcopy(before)
+    after["directions"] = [dict(dirs[2]), dict(dirs[0], angle="改写的角度"), dict(dirs[1])]
+    assert stages.settle_issues(before, after, [{"path": "directions"}]) == [{"path": "directions", "dropped": True}]
+    assert after["directions"] == [dict(dirs[0], angle="改写的角度")], "改写了的留下, 原样留着的拿掉"
+
+    after = copy.deepcopy(before)
+    after["directions"] = [dict(d, angle=d["angle"] + "改") for d in dirs]
+    assert stages.settle_issues(before, after, [{"path": "directions"}]) == [] and len(after["directions"]) == 3
+
+    after = copy.deepcopy(before)
+    after["red_lines"] = [{"rule": "基线", "ref": "AD-09"}]                 # 客户的那条删了, 基线拿不掉也不用记
+    assert stages.settle_issues(before, after, [{"path": "red_lines"}]) == []
+    after = copy.deepcopy(before)
+    after["red_lines"].reverse()
+    assert stages.settle_issues(before, after, [{"path": "red_lines"}]) == [{"path": "red_lines", "dropped": True}]
+    assert after["red_lines"] == [{"rule": "基线", "ref": "AD-09"}]
+
+    after = copy.deepcopy(before)
+    after["tone"]["use"].reverse()
+    after["audience"]["labels"].reverse()
+    out = stages.settle_issues(before, after, [{"path": "tone"}, {"path": "audience"}])
+    assert out == [{"path": "tone", "dropped": True}, {"path": "audience", "dropped": True}]
+    assert after["tone"] == {"voice": "", "use": [], "avoid": []} and after["audience"]["labels"] == []
+    after = copy.deepcopy(before)
+    after["tone"]["voice"] = "像同事"
+    assert stages.settle_issues(before, after, [{"path": "tone"}]) == [] and after["tone"]["voice"] == "像同事"
+
+
 def test_conflict_numbers_must_come_from_their_own_quotes():
     ix = checks.MaterialIndex(["合成资料：首发价19.9元一组。另一份写的是首发价29.9元一组。"])
     q = {"quote_a": "首发价19.9元一组", "quote_b": "另一份写的是首发价29.9元一组"}
