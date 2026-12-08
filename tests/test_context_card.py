@@ -1678,8 +1678,8 @@ def test_claim_cas_waits_for_claimable_at():
     runner = make_runner(db, llm)
     orig = runner.store.list_pending
 
-    def desk_merges_after_the_read(limit=20):
-        rows = orig(limit)
+    def desk_merges_after_the_read(*a, **kw):
+        rows = orig(*a, **kw)
         row(db)["claimable_at"] = _iso(NOW + timedelta(seconds=90))    # 写作台刚并进一段, 防抖往后推
         return rows
 
@@ -1687,6 +1687,28 @@ def test_claim_cas_waits_for_claimable_at():
     assert runner.tick() == "idle" and llm.calls == []
     assert (row(db)["status"], row(db)["attempts"]) == ("pending", 0)
     assert make_runner(db, llm, clock=lambda: NOW + timedelta(seconds=91)).tick() == "ready"
+
+
+# ── 没到点的行挡不住后面能整理的项目 ────────────────────────────────────
+def test_delayed_rows_do_not_hide_a_claimable_project(caplog):
+    """Codex 12-08: 原来按 created_at 取前 20 条再筛; 前面 20 条都还没到 claimable_at(资料还在进来), 后面能整理的那个项目
+    一直轮不到。现在只读到点的、按 claimable_at 排。"""
+    db = make_env()
+    t = db.rows("autowriter", "project_context")
+    for i in range(205):                                 # 比当前项目早建、claimable_at 都在后头; 比一页(200)多
+        t.append(dict(copy.deepcopy(t[0]), id=f"row-d{i:03d}", project_id=f"proj-d{i:03d}",
+                      created_at=_iso(NOW - timedelta(hours=2, seconds=i)),
+                      claimable_at=_iso(NOW + timedelta(seconds=60 + i))))
+    llm = FakeLLM(script())
+    assert make_runner(db, llm).tick() == "ready" and row(db)["status"] == "ready"
+    assert all(r["status"] == "pending" and r["attempts"] == 0 for r in t[1:])
+    store = make_runner(db, llm).store
+    assert store.list_pending(_iso(NOW)) == []                               # 剩下的都没到点
+    later = store.list_pending(_iso(NOW + timedelta(seconds=70)))
+    assert [r["id"] for r in later] == [f"row-d{i:03d}" for i in range(11)], "到点的才读, 先到点的在前"
+    with caplog.at_level(logging.WARNING, logger="context_card.store"):
+        assert len(store.list_pending(_iso(NOW + timedelta(hours=1)), limit=5)) == 5
+    assert any("取满 5 条" in m for m in caplog.messages), "取满了要记一条, 不悄悄截断"
 
 
 # ── 策略方向只从团队的策略原话来 ──────────────────────────────────────

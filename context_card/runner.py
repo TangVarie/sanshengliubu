@@ -223,7 +223,7 @@ class ContextRunner:
 
     def _eligible(self, now: datetime) -> list[dict]:
         out = []
-        for row in self.store.list_pending():
+        for row in self.store.list_pending(now.isoformat()):
             attempts = int(row.get("attempts") or 0)
             if not self._attempts_left(row):
                 try:

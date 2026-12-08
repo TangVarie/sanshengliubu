@@ -142,11 +142,20 @@ class ContextStore:
         return out
 
     # ── 队列 ──
-    def list_pending(self, limit: int = 20) -> list[dict]:
+    def list_pending(self, now_iso: str | None = None, limit: int = 200) -> list[dict]:
+        """攒着的行。有 claimable_at 列(024)时只读已经到点的、按它排(024 在这一列上有部分索引) —— 原来按 created_at
+        取前 20 条再在 runner 里筛, 前 20 条都还没到点(资料还在一段段进来)时, 后面已经能整理的项目一条也轮不到(Codex 12-08)。
+        每个项目最多一条 pending(024 的唯一索引), 行数是项目数的量级; 取满 limit 记一条 warning, 不悄悄截断。"""
         cols = ",".join((_BASE_COLS,) + self.optional_cols)
-        resp = (self.aw.table(TABLE).select(cols).eq("status", "pending")
-                .order("created_at").limit(limit).execute())
-        return list(resp.data or [])
+        q = self.aw.table(TABLE).select(cols).eq("status", "pending")
+        if now_iso and "claimable_at" in self.optional_cols:
+            q = q.lte("claimable_at", now_iso).order("claimable_at")
+        else:
+            q = q.order("created_at")
+        rows = list(q.limit(limit).execute().data or [])
+        if len(rows) >= limit:
+            logger.warning("[context] 攒着的行取满 %d 条, 再往后的这一轮看不到", limit)
+        return rows
 
     def try_claim(self, row_id: str, attempts_seen: int, token: str, now_iso: str | None = None) -> bool:
         """pending → building。条件: 还是 pending、attempts 还是读到的、claimable_at 已到(有这一列时)。"""
