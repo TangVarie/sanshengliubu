@@ -1,5 +1,7 @@
 # 🏛️ 三省六部 · Prompt Engineering System
 
+> **2026-12-13 起先看 [`HANDOFF.md`](HANDOFF.md)**：这个仓现在在用的只有 worker 里的「项目背景卡」线程；下面写的老提示词工具 10-26 以后停用。
+
 > ⚠️ **单租户假设**(2026-05-22 audit R-019 确认)
 >
 > 本项目当前 schema (`db/schema.sql`) 对 5 张主表
