@@ -322,14 +322,14 @@ def test_truncated_revision_under_a_squeezed_cap_keeps_the_gated_card():
 
 
 def test_truncated_menxia_at_its_own_cap_fails_as_truncated():
-    """门下(DeepSeek V4 Pro, 开思考, 上限 16000, 走 parse)写到自己的上限、JSON 不完整: truncated, 不重调。
-    比的是门下自己的上限(16000), 不是太子的 20000 —— 比错了会被误算成 budget。"""
+    """门下(DeepSeek V4 Pro, 开思考, 上限 32000, 走 parse)写到自己的上限、JSON 不完整: truncated, 不重调。
+    比的是门下自己的上限 —— 比错了会被误算成 budget。"""
     db = make_env()
     llm = FakeLLM(script(menxia=[{"__text__": '{"verdict": "revise", "issues": [{"path": "facts[0]", "sev',
                                   "__stop__": "max_tokens"}, APPROVE]))
     assert make_runner(db, llm).tick() == "failed"
     assert llm.stages() == ["taizi", "zhongshu", "menxia"]
-    assert llm.calls[-1]["max_tokens"] == settings().stage_max_tokens["menxia"] == 16000
+    assert llm.calls[-1]["max_tokens"] == settings().stage_max_tokens["menxia"] == 32000
     r = row(db)
     assert r["error_class"] == "truncated" and r["run"]["json_retries"] == 0
     assert r["run"]["stages"][-1]["class"] == "truncated" and r["run"]["stages"][-1]["cut"] is True
@@ -799,17 +799,17 @@ def test_vendor_llm_disables_kimi_thinking_and_falls_back(monkeypatch):
     assert out == {"text": '{"ok": true}', "input_tokens": 10, "output_tokens": 5, "stop_reason": "end_turn",
                    "thought": False}
     assert sent[-1]["thinking"] == {"type": "disabled"} and sent[-1]["timeout"] == 30
-    # 太子、门下落在 DeepSeek 上: 不发 thinking 字段 = 它默认的思考(12-13 owner 定开)
+    # 太子、门下: 不发 thinking 字段 = 默认的思考(12-13 owner 定开)
     assert THINKING_STAGES == ("taizi", "menxia")
     v.complete(stage="menxia", model=LONGCTX_JUDGE_MODEL, system="s", user="u", max_tokens=100)
     assert "thinking" not in sent[-1]
     v.complete(stage="taizi", model=CHEAP_MODEL, system="s", user="u", max_tokens=100)
     assert "thinking" not in sent[-1]
-    # 这两步内容过滤换到 Kimi: 不思考
+    # 思考按岗位不按厂家(模型以后可能换): 这两步内容过滤换到 Kimi 也照样思考
     v.complete(stage="taizi", model=PRIMARY_MODEL, system="s", user="u", max_tokens=100)
-    assert sent[-1]["thinking"] == {"type": "disabled"}
+    assert "thinking" not in sent[-1]
     v.complete(stage="menxia", model=PRIMARY_MODEL, system="s", user="u", max_tokens=100)
-    assert sent[-1]["thinking"] == {"type": "disabled"}
+    assert "thinking" not in sent[-1]
     # 中书、修订内容过滤换到 DeepSeek: 也显式关(它们的上限只有 6000, 不关会被思考吃满)
     v.complete(stage="zhongshu", model=LONGCTX_JUDGE_MODEL, system="s", user="u", max_tokens=100)
     assert sent[-1]["thinking"] == {"type": "disabled"}
@@ -1394,9 +1394,10 @@ def test_default_cap_keeps_a_build_under_one_yuan():
     from context_card.settings import WEIGHT_UNIT_PER_M
 
     cap = load().max_weighted_tokens
-    assert cap == Settings().max_weighted_tokens == 145_000
+    assert cap == Settings().max_weighted_tokens == 730_000
     fx = 7.2
-    assert cap * WEIGHT_UNIT_PER_M / 1e6 * fx <= 1.0              # 加权 token 就是钱: 上限 = 最多花这么多
+    assert 4.9 <= cap * WEIGHT_UNIT_PER_M / 1e6 * fx <= 5.0        # 加权 token 就是钱: 上限 ≈ ¥5(owner 12-13: 别设太紧)
+    assert Settings().monthly_job_cap == load().monthly_job_cap == 100
     # 不管花在哪一家、输入还是输出, 加权 × 单位 = 实价
     for m in (CHEAP_MODEL, PRIMARY_MODEL, LONGCTX_JUDGE_MODEL, "some-unknown-model"):
         for i, o in ((10_000, 0), (0, 10_000), (3000, 7000)):
@@ -1404,16 +1405,23 @@ def test_default_cap_keeps_a_build_under_one_yuan():
 
 
 def test_every_stage_model_is_priced_and_unknown_models_are_priced_high():
-    """换了档位常量(换模型)却没补实价表, 这里会红: 不能拿一个不知道的价去算预算。"""
+    """换了档位常量(换模型)、两张价目表里都没有它的价, 这里会红: 不能拿一个不知道的价去算预算。
+    主流水线价目表里有的(比如 kimi-k3), 不用改背景卡这边就能换。"""
+    from context_card.settings import price_per_m
     from pipeline.config import COST_PER_1M_INPUT, COST_PER_1M_OUTPUT
 
+    def known(m):
+        return m in PRICE_PER_M or (COST_PER_1M_INPUT.get(m, 0) > 0 and COST_PER_1M_OUTPUT.get(m, 0) > 0)
+
     for primary, alt in Settings().stage_models.values():
-        assert primary in PRICE_PER_M and alt in PRICE_PER_M
+        assert known(primary) and known(alt)
     assert PRICE_PER_M[PRIMARY_MODEL] == (COST_PER_1M_INPUT[PRIMARY_MODEL], COST_PER_1M_OUTPUT[PRIMARY_MODEL])
+    assert price_per_m("kimi-k3") == (COST_PER_1M_INPUT["kimi-k3"], COST_PER_1M_OUTPUT["kimi-k3"])
+    assert price_per_m(CHEAP_MODEL) == PRICE_PER_M[CHEAP_MODEL]           # 这张表先于主流水线的旧价
     assert weighted_tokens(PRIMARY_MODEL, 1000, 0) == 1000                 # 单位就是 Kimi 的一个输入 token
     assert weighted_tokens(PRIMARY_MODEL, 0, 1000) == 4211                 # 输出 ≈ 4.2 倍
-    top_in = max(p[0] for p in PRICE_PER_M.values())
-    top_out = max(p[1] for p in PRICE_PER_M.values())
+    top_in = max([p[0] for p in PRICE_PER_M.values()] + list(COST_PER_1M_INPUT.values()))
+    top_out = max([p[1] for p in PRICE_PER_M.values()] + list(COST_PER_1M_OUTPUT.values()))
     assert cost_usd("some-unknown-model", 1_000_000, 1_000_000) == pytest.approx(top_in + top_out)
 
 
@@ -1434,8 +1442,8 @@ def test_thinking_sized_output_on_deepseek_no_longer_eats_the_budget_at_kimi_pri
     assert fresh.preflight(10_000, 20_000, LONGCTX_JUDGE_MODEL) == int((30_000 - 10_000 * 1.32 / 0.95) / (3.96 / 0.95))
     # 上限和超时跟着思考放大
     st = Settings()
-    assert st.stage_max_tokens == {"taizi": 20000, "zhongshu": 6000, "menxia": 16000, "revise": 6000}
-    assert st.call_timeout_seconds == load().call_timeout_seconds == 600.0
+    assert st.stage_max_tokens == {"taizi": 32000, "zhongshu": 12000, "menxia": 32000, "revise": 12000}
+    assert st.call_timeout_seconds == load().call_timeout_seconds == 900.0
 
 
 # ── 被打断的认领退还 / 令牌守卫 ───────────────────────────────────────
