@@ -12,17 +12,24 @@
 | 步 | 谁 | 做什么 |
 |---|---|---|
 | S0 | 代码 | 按库里原样的 materials 和 offset 切段, 再逐段去控制字符(含零宽、方向覆盖)、每段围栏成 `[USER_INPUT S#]`; 不足 300 字不调模型, 出「资料没写的」清单 + 品类 + 基线红线 |
-| 太子 | 廉价异厂家档(`CHEAP_MODEL`) | 分拣事实 / 说法 / 策略 / 客户禁区 / 人群 / 调性 / 矛盾 / 缺口, 每条带资料原话; 事实最多 12 条(写作台只认 F1–F12) |
+| 太子 | 廉价异厂家档(`CHEAP_MODEL`, 开思考, 输出上限 32000) | 分拣事实 / 说法 / 策略 / 客户禁区 / 人群 / 调性 / 矛盾 / 缺口, 每条带资料原话; 事实最多 12 条(写作台只认 F1–F12) |
 | D1 | 代码 | 见下「D1」 |
-| 中书 | 主力 Kimi 档(`PRIMARY_MODEL`, 关 thinking) | 只用核过的条目写卡, 兼礼部(调性)、户部(用词)、刑部(红线 + 换成)、吏部(人群)、兵部(只留「不点名贬低」) |
+| 中书 | 主力 Kimi 档(`PRIMARY_MODEL`, 不思考, 上限 12000) | 只用核过的条目写卡, 兼礼部(调性)、户部(用词)、刑部(红线 + 换成)、吏部(人群)、兵部(只留「不点名贬低」) |
 | D2 | 代码 | 见下「D2」 |
-| 门下 | 长上下文判断档(`LONGCTX_JUDGE_MODEL`, 异厂家) | approve / revise(≤8 条, hard / soft); 有 hard 就修订, 只有 soft 按 approve |
-| 修订 | 主力 Kimi 档 | 只一次; 再过 D2; 门下点名的那一项还在的(按内容认)从卡上拿掉, 记进 `review.unresolved` |
+| 门下 | 长上下文判断档(`LONGCTX_JUDGE_MODEL`, 异厂家, 开思考, 输出上限 32000) | approve / revise(≤8 条, hard / soft); 有 hard 就修订, 只有 soft 按 approve |
+| 修订 | 主力 Kimi 档(不思考, 上限 12000) | 只一次; 再过 D2; 门下点名的那一项还在的(按内容认)从卡上拿掉, 记进 `review.unresolved` |
 
 平常 3 次调用, 最多 4 次。补调只有三种, 每一次都单独记进 `run.stages`(一请求一行):
 JSON 坏了 / 门下判词读不懂 → 重调一次(从不修补); 内容过滤 → 换另一家一次;
 瞬时错误(超时 / 5xx / 限流)→ 同一家最多再试两次(2 秒、4 秒退避, 停机时立刻停)。
 anthropic SDK 自己的重试关掉(`max_retries=0`): 一次调用就是一个 HTTP 请求, 没有账本看不见的请求。
+
+思考(12-13 owner 定): 太子、门下这两步开着思考, **按岗位不按厂家**(模型以后可能换; 内容过滤换家也照样思考)——
+不发 `thinking` 字段, 就是 Kimi、DeepSeek 默认的思考。思考的 token 算在输出上限里, 所以这两步的上限放到 32000
+(正文 JSON 太子最多约 6000、门下约 3000, 其余留给思考)。中书、修订不思考, 落在哪家都显式发
+`thinking={"type":"disabled"}`, 上限 12000(卡最多约 8000 字, 留一倍)。上限只是天花板, 用多少算多少。
+思考块的内容从不取出、不进日志、不进 `run`; `run.stages` 那一行只带一个 `thought: true`。
+换成「不发字段就不思考、要显式开」的厂家时, `llm.py` 里要补一句。
 
 ### D1(太子之后)
 
@@ -102,24 +109,36 @@ worker 收到 SIGTERM: 主循环不再认领; 背景卡线程手上有行时, �
 
 ## 失败类别(`error_class`)
 
-`invalid_json` · `content_filter` · `balance` · `auth` · `not_configured` · `timeout` ·
+`invalid_json` · `truncated` · `content_filter` · `balance` · `auth` · `not_configured` · `timeout` ·
 `vendor_error` · `bad_request` · `budget` · `invalid_card` · `stale` · `attempts` · `internal` · `stopping` · `superseded`。
 `timeout` / `vendor_error` / `internal` / `stopping` 在 attempts 没满时放回 pending, 其余直接 failed;
 同项目已经有更新的一版时不放回, 标 `superseded`。不合格的卡(含写作台契约不收的)永远不落 ready。
+
+`truncated`(12-13 加): 模型写到这一岗的输出上限(`stop_reason=max_tokens`)、JSON 不完整。不重调(同样的输入和上限
+多半还截断), 直接 failed; 上限是被这一版剩下的预算压低的算 `budget`。`run.stages` 那一行带 `cut: true`, 回应里有
+思考块的再带 `thought: true`(只有布尔)。12-13 HATHERINE 两版就是这样: DeepSeek V4 默认开着思考, 思考吃满太子
+当时的 6000, 正文写一半就断了 —— 当时还记成 `invalid_json`。owner 定照样思考, 上限放宽(见上「思考」); 思考特别长、
+把放宽后的上限也吃满时, 仍然记 `truncated`。
 
 ## 开关(只配 worker)
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `CONTEXT_JOBS` | 不起 | `1` 才起线程 |
-| `CONTEXT_MONTHLY_JOB_CAP` | 40 | 北京时间自然月的认领次数上限(含退还的那几次, 从严); 到了就不认领, 行留在 pending。设 `0` = 急停 |
-| `CONTEXT_MAX_WEIGHTED_TOKENS` | 145000 | 一次构建(一行 = 一版资料, 含它的全部认领)的上限, 加权 = 输入 + 4.2 × 输出; 每一次请求都计入(重试的照算, 客户端超时和停机时还在路上的按「输入估算 + 输出上限」最坏情况扣)。前几次认领花掉的记在 `run`(`prior_*`), 下一次接着往上记, 写回的 `weighted_tokens` / `cost_usd` / `llm_calls` 是整行累计。Kimi 档官方价、汇率 7.2 时 ≈ ¥0.99 |
+| `CONTEXT_MONTHLY_JOB_CAP` | 100 | 北京时间自然月的认领次数上限(含退还的那几次, 从严); 到了就不认领, 行留在 pending。设 `0` = 急停。只防失控, 正常用碰不到(owner 12-13: 限制别设太紧) |
+| `CONTEXT_MAX_WEIGHTED_TOKENS` | 730000 | 一次构建(一行 = 一版资料, 含它的全部认领)的上限, 加权 = 这次请求按实价算的钱 ÷ 一个 Kimi 输入 token 的钱(Kimi 的请求就是「输入 + 4.2 × 输出」, DeepSeek 的按它自己的价折算, 实价表见下); 每一次请求都计入(重试的照算, 客户端超时和停机时还在路上的按「输入估算 + 输出上限」最坏情况扣)。前几次认领花掉的记在 `run`(`prior_*`), 下一次接着往上记, 写回的 `weighted_tokens` / `cost_usd` / `llm_calls` 是整行累计。730000 ≈ $0.69, 汇率 7.2 时 ≈ ¥5, 不管花在哪一家。按现在的模型一版最多一两块钱, 留足余量(owner 12-13: 别设太紧, 模型以后可能换) |
 | `CONTEXT_POLL_SECONDS` | 30 | 轮询间隔 |
 | `CONTEXT_STALE_MINUTES` | 20 | building 行心跳停多久算僵尸 |
 | `CONTEXT_MAX_ATTEMPTS` | 2 | 每行最多认领几次。停机打断(`stopping`)和认领被收回后行又回到 pending 的那几次退还, 记在 `run.refunded`; 连退还在内最多 `CONTEXT_MAX_ATTEMPTS + 2` 次 |
 | `CONTEXT_DEBOUNCE_SECONDS` | 90 | pending 行静置多久才认领(和写作台的 `claimable_at` 取晚的那个) |
-| `CONTEXT_CALL_TIMEOUT_SECONDS` | 420 | 单次请求超时(墙钟上限再 +60) |
-| `CONTEXT_KIMI_THINKING` | `disabled` | `omit` = 不发 thinking 字段; 端点不认 `disabled` 时进程内自动退回 `omit` |
+| `CONTEXT_CALL_TIMEOUT_SECONDS` | 900 | 单次请求超时(墙钟上限再 +60)。太子、门下开着思考, 一次请求可能要好几分钟 |
+| `CONTEXT_KIMI_THINKING` | `disabled` | 名字是历史原因: `disabled` = 中书、修订对 Kimi 和 DeepSeek 都发 `thinking={"type":"disabled"}`; `omit` = 哪儿都不发, 各家按默认(中书、修订也会思考, 别用); 某一家端点不认 `disabled` 时进程内只对那一家退回 `omit`。太子、门下两种取值都不发。启动日志 `thinking=` 显示当前值, `think=` 是开思考的岗位, `max_tokens=` 是各岗位上限 |
+
+实价表(`context_card/settings.py` 的 `PRICE_PER_M`, 美元 / 百万 token, 输入没命中缓存 / 输出; 12-13 按两家官网核过):
+Kimi 主力档 0.95 / 4.00; DeepSeek Flash 0.30 / 1.20; DeepSeek V4 Pro 1.32 / 3.96。DeepSeek 分高峰 / 低谷(低谷是一半),
+一律按高峰价算, 偏保守。`run.stages[].cost_usd` 和加权 token 都按这个价。这张表没有的模型去主流水线的价目表
+(`pipeline/config.py`, 有 kimi-k3 等)查; 两边都没有按两张表里最贵的价算(宁可多算)。主流水线那张表 DeepSeek 两档
+还是 8 月的旧价, 所以这三个先查背景卡这张。换模型: 改 `settings.py` 的 `stage_models`; 新模型两张表都没价时测试会拦。
 
 ## 数据边界
 

@@ -37,7 +37,7 @@ def _fake_client(monkeypatch, create):
         messages = _Messages()
 
     monkeypatch.setattr(agents, "get_client_for_model", lambda m: _Client())
-    monkeypatch.setattr(llm_mod, "_THINKING_REJECTED", threading.Event())
+    monkeypatch.setattr(llm_mod, "_THINKING_REJECTED", {v: threading.Event() for v in llm_mod._THINKING_OFF_VENDORS})
     seen: list[BaseException] = []
     real = llm_mod.classify
     monkeypatch.setattr(llm_mod, "classify", lambda exc: seen.append(exc) or real(exc))

@@ -34,7 +34,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from context_card import checks
-from context_card.settings import Settings, load
+from context_card.settings import THINKING_STAGES, Settings, load
 from context_card.stages import BuildResult, JobInput, Ledger, build_card, prior_spend
 from context_card.store import ContextStore, month_start_iso, parse_ts
 
@@ -154,11 +154,12 @@ class ContextRunner:
         self.table_ok = state.get("table") == "ok"
         logger.info(
             "[context] 背景卡线程启动 · key_role=%s · table=%s · rows=%s · optional=%s · tv_read=%s"
-            " · cap=%s/月 · max_weighted=%s · stale=%smin · attempts<=%s",
+            " · cap=%s/月 · max_weighted=%s · stale=%smin · attempts<=%s · thinking=%s · think=%s · max_tokens=%s",
             state.get("key_role"), state.get("table"), state.get("rows"),
             ",".join(state.get("optional_cols") or []) or "-", state.get("tv_read"),
             self.settings.monthly_job_cap, self.settings.max_weighted_tokens,
-            self.settings.stale_minutes, self.settings.max_attempts,
+            self.settings.stale_minutes, self.settings.max_attempts, self.settings.kimi_thinking,
+            ",".join(THINKING_STAGES), ",".join(f"{k}:{v}" for k, v in self.settings.stage_max_tokens.items()),
         )
         if state.get("key_role") not in ("service_role", "secret"):
             logger.warning("[context] SUPABASE_KEY 不是 service_role(%s): autowriter 表开着 RLS 且无 policy, "

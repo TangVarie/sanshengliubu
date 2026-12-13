@@ -188,7 +188,9 @@ class FakeDB:
 
 class FakeLLM:
     """按岗位排队的假模型。每个回应是 dict(JSON 对象, 会被序列化成正文)、str(原样正文)、
-    LLMError / Exception(抛出), 或 callable(stage, model, user) → 上述之一。"""
+    LLMError / Exception(抛出), 或 callable(stage, model, user) → 上述之一。
+    dict 里可以带 __usage__=(输入, 输出)、__stop__="max_tokens"(截断)、__thought__=True(有思考块)、
+    __text__="原样正文"(带了它就不序列化 dict, 用它当正文)。"""
 
     def __init__(self, script: dict[str, list] | None = None, *, usage=(1200, 800)):
         self.script = {k: list(v) for k, v in (script or {}).items()}
@@ -207,12 +209,19 @@ class FakeLLM:
             item = item(stage, model, user)
         if isinstance(item, BaseException):
             raise item
-        usage = self.usage
-        if isinstance(item, dict) and "__usage__" in item:
+        usage, stop, thought = self.usage, "end_turn", False
+        if isinstance(item, dict) and any(k in item for k in ("__usage__", "__stop__", "__thought__", "__text__")):
             item = dict(item)
-            usage = item.pop("__usage__")
+            usage = item.pop("__usage__", usage)
+            stop = item.pop("__stop__", stop)
+            thought = bool(item.pop("__thought__", False))
+            if "__text__" in item:
+                item = item.pop("__text__")
         text = item if isinstance(item, str) else json.dumps(item, ensure_ascii=False)
-        return {"text": text, "input_tokens": usage[0], "output_tokens": usage[1], "stop_reason": "end_turn"}
+        out = {"text": text, "input_tokens": usage[0], "output_tokens": usage[1], "stop_reason": stop}
+        if thought:
+            out["thought"] = True
+        return out
 
     def stages(self) -> list[str]:
         return [c["stage"] for c in self.calls]
