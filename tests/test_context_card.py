@@ -319,6 +319,20 @@ def test_truncated_revision_under_a_squeezed_cap_keeps_the_gated_card():
     assert r["run"]["stages"][-1]["class"] == "truncated" and r["run"]["stages"][-1]["cut"] is True
 
 
+def test_truncated_menxia_at_its_own_cap_fails_as_truncated():
+    """门下(DeepSeek V4 Pro, 上限 3000, 走 parse)写到自己的上限、JSON 不完整: truncated, 不重调。
+    比的是门下自己的上限(3000), 不是别的岗位的 6000 —— 比错了会被误算成 budget。"""
+    db = make_env()
+    llm = FakeLLM(script(menxia=[{"__text__": '{"verdict": "revise", "issues": [{"path": "facts[0]", "sev',
+                                  "__stop__": "max_tokens"}, APPROVE]))
+    assert make_runner(db, llm).tick() == "failed"
+    assert llm.stages() == ["taizi", "zhongshu", "menxia"]
+    assert llm.calls[-1]["max_tokens"] == settings().stage_max_tokens["menxia"] == 3000
+    r = row(db)
+    assert r["error_class"] == "truncated" and r["run"]["json_retries"] == 0
+    assert r["run"]["stages"][-1]["class"] == "truncated" and r["run"]["stages"][-1]["cut"] is True
+
+
 def test_complete_but_unreadable_json_at_the_cap_still_gets_its_retry():
     """门下: JSON 是完整的、只是 verdict 读不懂, 后面又写到了上限 —— 不算截断, 照旧当坏 JSON 重调一次。"""
     bad = {"__text__": '{"verdict": "needs_revision", "issues": []} 以下是补充说明：门下认为', "__stop__": "max_tokens"}
@@ -828,6 +842,40 @@ def test_vendor_llm_thinking_rejection_is_remembered_per_vendor(monkeypatch):
     assert sent[-1]["thinking"] == {"type": "disabled"}                # DeepSeek 不受连累
     v.complete(stage="zhongshu", model=PRIMARY_MODEL, system="s", user="u", max_tokens=100)
     assert "thinking" not in sent[-1]
+
+
+def test_vendor_llm_deepseek_rejection_falls_back_for_deepseek_only(monkeypatch, caplog):
+    """DeepSeek 端点不认 thinking 字段(400 带 thinking): 不带这个字段重发一次, 只对 DeepSeek 记住;
+    Kimi 照发。日志只写是哪一家, 不带厂商的报错原文。"""
+    import pipeline.agents as agents
+    from context_card import llm as llm_mod
+
+    sent: list[dict] = []
+
+    class _Messages:
+        def create(self, **kw):
+            sent.append(kw)
+            if "thinking" in kw and kw["model"] == CHEAP_MODEL:
+                raise _BadThinking("SECRET-VENDOR-TEXT unsupported parameter: thinking")
+            return _Resp('{"ok": true}')
+
+    class _Client:
+        messages = _Messages()
+
+    monkeypatch.setattr(agents, "get_client_for_model", lambda m: _Client())
+    rejected = fresh_rejected()
+    monkeypatch.setattr(llm_mod, "_THINKING_REJECTED", rejected)
+    v = VendorLLM(timeout_seconds=30)
+    with caplog.at_level(logging.WARNING, logger="context_card.llm"):
+        out = v.complete(stage="taizi", model=CHEAP_MODEL, system="s", user="u", max_tokens=100)
+    assert out["text"] == '{"ok": true}'
+    assert "thinking" in sent[-2] and "thinking" not in sent[-1]
+    assert rejected["deepseek"].is_set() and not rejected["kimi"].is_set()
+    assert "deepseek" in caplog.text and "SECRET-VENDOR-TEXT" not in caplog.text
+    v.complete(stage="menxia", model=LONGCTX_JUDGE_MODEL, system="s", user="u", max_tokens=100)
+    assert "thinking" not in sent[-1]                                  # 同一家, 进程内记住了
+    v.complete(stage="zhongshu", model=PRIMARY_MODEL, system="s", user="u", max_tokens=100)
+    assert sent[-1]["thinking"] == {"type": "disabled"}                # Kimi 不受连累
 
 
 def test_vendor_llm_reports_thinking_blocks_and_truncation(monkeypatch):
