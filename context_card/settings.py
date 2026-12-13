@@ -15,13 +15,14 @@
                                (退还记在 run.refunded; 连退还在内最多 CONTEXT_MAX_ATTEMPTS + 2 次, 防死循环)。
   CONTEXT_DEBOUNCE_SECONDS     pending 行要静置多久才认领(多段粘贴合并), 默认 90。
   CONTEXT_CALL_TIMEOUT_SECONDS 单次模型请求超时, 默认 420(墙钟硬上限再加 60)。
-  CONTEXT_KIMI_THINKING        disabled(默认)= 对 Kimi 显式发 thinking={"type":"disabled"};
-                               omit = 不发这个字段。端点不认时会自动退回 omit 一次。
+  CONTEXT_KIMI_THINKING        disabled(默认)= 对 Kimi 和 DeepSeek 都显式发 thinking={"type":"disabled"}
+                               (名字是历史原因; 12-13 起 DeepSeek 也发: V4 默认开着思考, 会吃掉输出上限);
+                               omit = 两家都不发。某一家的端点不认时, 只对那一家自动退回 omit。
 
 模型按岗位钉死在这里(复用 pipeline.config 的档位常量, 不手写模型名):
-  太子  廉价异厂家档(分拣, JSON)      内容过滤时换主力 Kimi 档
+  太子  廉价异厂家档(分拣, JSON, 关 thinking)      内容过滤时换主力 Kimi 档
   中书  主力 Kimi 档(关 thinking)      内容过滤时换长上下文判断档
-  门下  长上下文判断档(异厂家审议)    内容过滤时换主力 Kimi 档
+  门下  长上下文判断档(异厂家审议, 关 thinking)    内容过滤时换主力 Kimi 档
   修订  主力 Kimi 档(关 thinking)      内容过滤时换长上下文判断档
 """
 
@@ -68,7 +69,7 @@ class Settings:
         "menxia": (LONGCTX_JUDGE_MODEL, PRIMARY_MODEL),
         "revise": (PRIMARY_MODEL, LONGCTX_JUDGE_MODEL),
     })
-    # 岗位 → 输出 token 上限(都关 thinking, 这些就是正文上限)
+    # 岗位 → 输出 token 上限(四个岗位都关 thinking, 这些就是正文上限; 写到上限截断了记 truncated)
     stage_max_tokens: dict = field(default_factory=lambda: {
         "taizi": 6000,
         "zhongshu": 6000,

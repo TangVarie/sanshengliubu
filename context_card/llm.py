@@ -2,7 +2,7 @@
 
 为什么不直接用 kimi_client._call_kimi_raw: 那是辅助层的同步路径, 请求超时钉在
 KIMI_ASSIST_TIMEOUT_SECONDS(120s, 给页面上等着的人用), 也没法传 thinking 参数。
-背景卡是后台任务, 中书一次要吐几千 token, 而且要显式关 thinking。所以这里只把
+背景卡是后台任务, 中书一次要吐几千 token, 而且要显式关 thinking(Kimi 和 DeepSeek 两家都关)。所以这里只把
 同一套积木重新拼一遍:
   · 路由     pipeline.agents.get_client_for_model(同一份 vendor 路由, 不复制 base_url)
   · 瞬时错误 pipeline.llm_retry._is_transient 的指纹(欠费不算瞬时); 但**不用** call_with_retry:
@@ -39,8 +39,13 @@ _BALANCE_MARKERS = (
     "insufficient_user_quota", "余额不足", "欠费",
 )
 
-# Kimi 端点若不认 thinking={"type":"disabled"}, 第一次 400 之后整个进程都不再发。
-_THINKING_REJECTED = threading.Event()
+# 显式发 thinking={"type":"disabled"} 的厂家。两家的 anthropic-compat 端点都认这个字段。
+# DeepSeek V4 Flash / Pro 默认开着思考, 思考的 token 算在 max_tokens 里: 不关的话太子(上限 6000)
+# 一次就被思考吃满, 正文 JSON 写一半就截断, 两次都 invalid_json(12-13 HATHERINE 两版都是这样没整理成的)。
+# pipeline/agents/__init__.py 里「DeepSeek 端点不理 thinking」那段注释说的是主流水线, 这里不照它。
+_THINKING_OFF_VENDORS = ("kimi", "deepseek")
+# 某一家的端点若不认这个字段, 第一次 400 之后整个进程对**那一家**都不再发(按家分开记, 一家不认不连累另一家)。
+_THINKING_REJECTED: dict[str, threading.Event] = {v: threading.Event() for v in _THINKING_OFF_VENDORS}
 # 墙钟上限 = 单次请求超时 + 这么多秒。
 _DEADLINE_SLACK_SECONDS = 60.0
 
@@ -64,7 +69,9 @@ class LLMError(RuntimeError):
 class LLMClient(Protocol):
     def complete(self, *, stage: str, model: str, system: str, user: str,
                  max_tokens: int) -> dict[str, Any]:
-        """返回 {"text", "input_tokens", "output_tokens", "stop_reason"}; 失败抛 LLMError。"""
+        """返回 {"text", "input_tokens", "output_tokens", "stop_reason", "thought"}; 失败抛 LLMError。
+        stop_reason == "max_tokens": 写到输出上限被截断了。thought: 回应里有思考块(发了 disabled 还在思考
+        = 端点没理这个字段)。"""
 
 
 _TRANSIENT_STATUS = frozenset({408, 409, 425, 429, 500, 502, 503, 504, 529})
@@ -99,7 +106,8 @@ def _thinking_rejected(exc: BaseException) -> bool:
 
 class VendorLLM:
     """真实调用。按模型名走 Kimi / DeepSeek 的 anthropic-compat 端点。一次 complete() = 一次请求
-    (只有「端点不认 thinking 参数」的 400 会不带这个参数再发一次, 400 不计费); 不在这里重试。"""
+    (只有「端点不认 thinking 参数」的 400 会不带这个参数再发一次, 400 不计费); 不在这里重试。
+    kimi_thinking 这个名字是历史原因: disabled 现在对 Kimi 和 DeepSeek 都发, omit 两家都不发。"""
 
     def __init__(self, *, timeout_seconds: float, kimi_thinking: str = "disabled"):
         self.timeout = float(timeout_seconds)
@@ -119,8 +127,10 @@ class VendorLLM:
         if callable(with_options):
             client = with_options(max_retries=0)
 
-        send_thinking = (_model_vendor(model) == "kimi" and self.kimi_thinking == "disabled"
-                         and not _THINKING_REJECTED.is_set())
+        vendor = _model_vendor(model)
+        rejected = _THINKING_REJECTED.get(vendor)
+        send_thinking = (rejected is not None and self.kimi_thinking == "disabled"
+                         and not rejected.is_set())
 
         def _request(with_thinking: bool):
             kwargs: dict[str, Any] = dict(
@@ -158,21 +168,23 @@ class VendorLLM:
             try:
                 resp = _with_deadline(send_thinking)
             except Exception as exc:  # noqa: BLE001
-                if send_thinking and _thinking_rejected(exc):
-                    _THINKING_REJECTED.set()
-                    logger.warning("[context] Kimi 端点不认 thinking=disabled, 本进程改为不发该字段")
+                if send_thinking and rejected is not None and _thinking_rejected(exc):
+                    rejected.set()
+                    logger.warning("[context] %s 端点不认 thinking=disabled, 本进程对这一家改为不发该字段", vendor)
                     resp = _with_deadline(False)
                 else:
                     raise
         except Exception as exc:  # noqa: BLE001
             raise classify(exc) from None
 
-        parts = [getattr(b, "text", "") or "" for b in (getattr(resp, "content", None) or [])
-                 if getattr(b, "type", None) == "text"]
+        blocks = getattr(resp, "content", None) or []
+        parts = [getattr(b, "text", "") or "" for b in blocks if getattr(b, "type", None) == "text"]
+        thought = any(getattr(b, "type", None) in ("thinking", "redacted_thinking") for b in blocks)
         usage = getattr(resp, "usage", None)
         return {
             "text": "".join(parts).strip(),
             "input_tokens": int(getattr(usage, "input_tokens", 0) or 0) if usage else 0,
             "output_tokens": int(getattr(usage, "output_tokens", 0) or 0) if usage else 0,
             "stop_reason": str(getattr(resp, "stop_reason", "") or ""),
+            "thought": thought,
         }

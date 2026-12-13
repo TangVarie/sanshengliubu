@@ -8,6 +8,9 @@
 失败类别(写进 project_context.error_class, 只有类别没有文字):
   invalid_json   同一岗位连续两次拿不到合法 JSON(只重调, 从不修补); 门下的 verdict 不是 approve / revise、
                  或者 revise 却没有一条读得懂的 issue, 也算
+  truncated      输出写到上限被截断(stop_reason=max_tokens)、JSON 不完整: 不重调(同样的输入和上限多半还截断),
+                 立即停。是系统这边的问题(上限定小了 / 端点没关思考), 重传没用。上限是被这一版剩下的预算压低的,
+                 算 budget 不算 truncated
   content_filter 两家都拒
   balance / auth / not_configured   要人处理的账户问题
   timeout / vendor_error / bad_request   调用失败(前两种可再认领一次)
@@ -150,10 +153,16 @@ class Ledger:
                               "t0": time.monotonic()}
 
     def record(self, *, stage: str, model: str, input_tokens: int = 0, output_tokens: int = 0,
-               ms: int = 0, ok: bool = True, cls: str | None = None, estimated: bool = False) -> None:
+               ms: int = 0, ok: bool = True, cls: str | None = None, estimated: bool = False,
+               cut: bool = False, thought: bool = False) -> None:
         """记一次请求(回来了的)。estimated=True: 没拿到用量(客户端超时), 按发出去的输入估算 + 输出上限计 ——
-        厂商可能照样计费, 预算按最坏情况扣, 加权上限才是硬上限。"""
+        厂商可能照样计费, 预算按最坏情况扣, 加权上限才是硬上限。
+        cut: 写到输出上限被截断了; thought: 回应里有思考块。两样只在为真时进这一行(只有布尔, 没有文字)。"""
         row, cost = self._row(stage, model, input_tokens, output_tokens, ms, ok, cls, estimated)
+        if cut:
+            row["cut"] = True
+        if thought:
+            row["thought"] = True
         with self._lock:
             self._inflight = None
             self.calls += 1
@@ -300,10 +309,12 @@ class _Caller:
                     self.sleep(min(RETRY_INITIAL_WAIT * 2 ** (transient - 1), RETRY_MAX_WAIT))
                     continue
                 raise StageFailed(e.cls) from None
+            cut = str(r.get("stop_reason") or "") == "max_tokens"
             self.ledger.record(stage=stage, model=model,
                                input_tokens=int(r.get("input_tokens") or 0),
                                output_tokens=int(r.get("output_tokens") or 0),
-                               ms=int((time.monotonic() - t0) * 1000))
+                               ms=int((time.monotonic() - t0) * 1000),
+                               cut=cut, thought=bool(r.get("thought")))
             self.models_used[stage] = model
             if self.ledger.over():
                 raise BudgetExceeded()
@@ -315,6 +326,13 @@ class _Caller:
                     return parse(data)
                 except ValueError:
                     ok = False
+            if not ok and cut:
+                # 写到上限被截断: 同样的输入、同样的上限再调一次多半还截断, 不白花第二次。上限是被这一版剩下的
+                # 预算压低的 → 算 budget(修订那一步走「付不起就不修」); 否则 truncated(系统问题, 重传没用)。
+                self.ledger.mark_last("truncated")
+                if max_tokens < int(self.settings.stage_max_tokens[stage]):
+                    raise BudgetExceeded()
+                raise StageFailed("truncated")
             if not ok:
                 self.ledger.mark_last("invalid_json")
                 if not json_retry:

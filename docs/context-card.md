@@ -12,11 +12,11 @@
 | 步 | 谁 | 做什么 |
 |---|---|---|
 | S0 | 代码 | 按库里原样的 materials 和 offset 切段, 再逐段去控制字符(含零宽、方向覆盖)、每段围栏成 `[USER_INPUT S#]`; 不足 300 字不调模型, 出「资料没写的」清单 + 品类 + 基线红线 |
-| 太子 | 廉价异厂家档(`CHEAP_MODEL`) | 分拣事实 / 说法 / 策略 / 客户禁区 / 人群 / 调性 / 矛盾 / 缺口, 每条带资料原话; 事实最多 12 条(写作台只认 F1–F12) |
+| 太子 | 廉价异厂家档(`CHEAP_MODEL`, 关 thinking) | 分拣事实 / 说法 / 策略 / 客户禁区 / 人群 / 调性 / 矛盾 / 缺口, 每条带资料原话; 事实最多 12 条(写作台只认 F1–F12) |
 | D1 | 代码 | 见下「D1」 |
 | 中书 | 主力 Kimi 档(`PRIMARY_MODEL`, 关 thinking) | 只用核过的条目写卡, 兼礼部(调性)、户部(用词)、刑部(红线 + 换成)、吏部(人群)、兵部(只留「不点名贬低」) |
 | D2 | 代码 | 见下「D2」 |
-| 门下 | 长上下文判断档(`LONGCTX_JUDGE_MODEL`, 异厂家) | approve / revise(≤8 条, hard / soft); 有 hard 就修订, 只有 soft 按 approve |
+| 门下 | 长上下文判断档(`LONGCTX_JUDGE_MODEL`, 异厂家, 关 thinking) | approve / revise(≤8 条, hard / soft); 有 hard 就修订, 只有 soft 按 approve |
 | 修订 | 主力 Kimi 档 | 只一次; 再过 D2; 门下点名的那一项还在的(按内容认)从卡上拿掉, 记进 `review.unresolved` |
 
 平常 3 次调用, 最多 4 次。补调只有三种, 每一次都单独记进 `run.stages`(一请求一行):
@@ -102,10 +102,15 @@ worker 收到 SIGTERM: 主循环不再认领; 背景卡线程手上有行时, �
 
 ## 失败类别(`error_class`)
 
-`invalid_json` · `content_filter` · `balance` · `auth` · `not_configured` · `timeout` ·
+`invalid_json` · `truncated` · `content_filter` · `balance` · `auth` · `not_configured` · `timeout` ·
 `vendor_error` · `bad_request` · `budget` · `invalid_card` · `stale` · `attempts` · `internal` · `stopping` · `superseded`。
 `timeout` / `vendor_error` / `internal` / `stopping` 在 attempts 没满时放回 pending, 其余直接 failed;
 同项目已经有更新的一版时不放回, 标 `superseded`。不合格的卡(含写作台契约不收的)永远不落 ready。
+
+`truncated`(12-13 加): 模型写到这一岗的输出上限(`stop_reason=max_tokens`)、JSON 不完整。不重调(同样的输入和上限
+多半还截断), 直接 failed; 上限是被这一版剩下的预算压低的算 `budget`。`run.stages` 那一行带 `cut: true`, 回应里有
+思考块的再带 `thought: true`(只有布尔)。12-13 HATHERINE 两版就是这样: DeepSeek V4 默认开着思考, 思考吃满太子的
+6000, 正文写一半就断了 —— 当时还记成 `invalid_json`。从这版起太子、门下(DeepSeek)和中书、修订(Kimi)都显式关思考。
 
 ## 开关(只配 worker)
 
@@ -119,7 +124,7 @@ worker 收到 SIGTERM: 主循环不再认领; 背景卡线程手上有行时, �
 | `CONTEXT_MAX_ATTEMPTS` | 2 | 每行最多认领几次。停机打断(`stopping`)和认领被收回后行又回到 pending 的那几次退还, 记在 `run.refunded`; 连退还在内最多 `CONTEXT_MAX_ATTEMPTS + 2` 次 |
 | `CONTEXT_DEBOUNCE_SECONDS` | 90 | pending 行静置多久才认领(和写作台的 `claimable_at` 取晚的那个) |
 | `CONTEXT_CALL_TIMEOUT_SECONDS` | 420 | 单次请求超时(墙钟上限再 +60) |
-| `CONTEXT_KIMI_THINKING` | `disabled` | `omit` = 不发 thinking 字段; 端点不认 `disabled` 时进程内自动退回 `omit` |
+| `CONTEXT_KIMI_THINKING` | `disabled` | 名字是历史原因: `disabled` 对 Kimi 和 DeepSeek 都发 `thinking={"type":"disabled"}`; `omit` = 两家都不发(DeepSeek 会默认思考, 别用); 某一家端点不认 `disabled` 时进程内只对那一家退回 `omit`。启动日志 `thinking=` 显示当前值 |
 
 ## 数据边界
 

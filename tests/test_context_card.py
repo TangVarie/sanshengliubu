@@ -262,6 +262,70 @@ def test_invalid_json_twice_fails_without_further_calls():
     assert r["status"] == "failed" and r["error_class"] == "invalid_json" and r["card"] is None
 
 
+def test_truncated_output_fails_at_once_without_a_second_call():
+    """12-13 HATHERINE: 太子写到输出上限被截断, JSON 不完整。不再白调第二次, 记 truncated(系统问题, 重传没用)。"""
+    db = make_env()
+    llm = FakeLLM(script(taizi=[{"__text__": '{"facts": [{"claim": "每瓶', "__stop__": "max_tokens",
+                                 "__thought__": True}]))
+    assert make_runner(db, llm).tick() == "failed"
+    assert llm.stages() == ["taizi"]
+    r = row(db)
+    assert r["error_class"] == "truncated" and r["card"] is None and r["run"]["json_retries"] == 0
+    st = r["run"]["stages"][0]
+    assert st["class"] == "truncated" and st["cut"] is True and st["thought"] is True and st["ok"] is False
+
+
+def test_truncated_but_complete_json_is_accepted():
+    """截断标记在, 但正文本身是完整合法的 JSON: 照常用, 只在账本上记一笔 cut。"""
+    db = make_env()
+    llm = FakeLLM(script(taizi=[dict(TAIZI_OK, __stop__="max_tokens")]))
+    assert make_runner(db, llm).tick() == "ready"
+    assert llm.stages() == ["taizi", "zhongshu", "menxia"]
+    st = row(db)["run"]["stages"][0]
+    assert st["cut"] is True and st["ok"] is True and "thought" not in st
+
+
+def test_truncated_under_a_budget_squeezed_cap_counts_as_budget():
+    """上限是被这一版剩下的预算压低的(小于岗位上限)时截断: 算 budget, 不算 truncated。"""
+    db = make_env()
+    llm = FakeLLM(script(taizi=[{"__text__": '{"facts": [', "__stop__": "max_tokens"}]))
+    assert make_runner(db, llm, settings(max_weighted_tokens=20_000)).tick() == "failed"
+    assert llm.stages() == ["taizi"]
+    assert 1000 <= llm.calls[0]["max_tokens"] < settings().stage_max_tokens["taizi"]
+    r = row(db)
+    assert r["error_class"] == "budget" and r["run"]["stages"][0]["class"] == "truncated"
+
+
+def test_truncated_revision_under_a_squeezed_cap_keeps_the_gated_card():
+    """修订那一步: 上限被剩下的预算压低以后截断 → 当「付不起修订」, 卡本身合格就不白扔(同 unrevised_budget)。"""
+    menxia = {"verdict": "revise", "issues": [
+        {"path": "directions[2].angle", "severity": "hard", "problem": "没有资料支撑", "fix": "删掉"}]}
+    d = draft_ok()
+    d["directions"].append({"name": "第四个方向", "angle": "换季时给同事带一瓶的小场景", "fact_ids": ["F1"]})
+    cut = {"__text__": '{"card": {"facts": [', "__stop__": "max_tokens"}
+    # 先跑一遍量出修订那次请求的输入估算, 再把上限定成「修订只剩约 2400 输出」。
+    probe = FakeLLM(script(zhongshu=[d], menxia=[menxia], revise=[cut]))
+    make_runner(make_env(), probe).tick()
+    rev = [c for c in probe.calls if c["stage"] == "revise"][0]
+    est_in = int(len(stages.prompt("revise") + rev["user"]) * stages._TOKENS_PER_CHAR)
+    spent = 3 * int(1200 + stages.OUTPUT_WEIGHT * 800)
+    db = make_env()
+    llm = FakeLLM(script(zhongshu=[d], menxia=[menxia], revise=[cut]))
+    assert make_runner(db, llm, settings(max_weighted_tokens=spent + est_in + 10_000)).tick() == "ready"
+    assert llm.stages() == ["taizi", "zhongshu", "menxia", "revise"]
+    assert 1000 <= llm.calls[-1]["max_tokens"] < settings().stage_max_tokens["revise"]
+    r = row(db)
+    assert r["card"]["review"]["verdict"] == "unrevised_budget"
+    assert r["run"]["stages"][-1]["class"] == "truncated" and r["run"]["stages"][-1]["cut"] is True
+
+
+def test_untruncated_stages_carry_no_cut_or_thought_keys():
+    db = make_env()
+    llm = FakeLLM(script())
+    assert make_runner(db, llm).tick() == "ready"
+    assert all("cut" not in st and "thought" not in st for st in row(db)["run"]["stages"])
+
+
 def test_content_filter_swaps_vendor_once():
     db = make_env()
     llm = FakeLLM(script(zhongshu=[content_filter(), draft_ok()]))
@@ -650,7 +714,13 @@ def test_llm_error_text_is_only_the_class():
     assert classify(_E("nope")).cls == "auth"
 
 
-# ── Kimi 关 thinking ─────────────────────────────────────────────────
+# ── Kimi / DeepSeek 关 thinking ──────────────────────────────────────
+def fresh_rejected() -> dict:
+    from context_card import llm as llm_mod
+
+    return {v: threading.Event() for v in llm_mod._THINKING_OFF_VENDORS}
+
+
 class _Block:
     type = "text"
 
@@ -693,22 +763,87 @@ def test_vendor_llm_disables_kimi_thinking_and_falls_back(monkeypatch):
         messages = _Messages()
 
     monkeypatch.setattr(agents, "get_client_for_model", lambda m: _Client())
-    monkeypatch.setattr(llm_mod, "_THINKING_REJECTED", threading.Event())
+    monkeypatch.setattr(llm_mod, "_THINKING_REJECTED", fresh_rejected())
     v = VendorLLM(timeout_seconds=30)
     out = v.complete(stage="zhongshu", model=PRIMARY_MODEL, system="s", user="u", max_tokens=100)
-    assert out == {"text": '{"ok": true}', "input_tokens": 10, "output_tokens": 5, "stop_reason": "end_turn"}
+    assert out == {"text": '{"ok": true}', "input_tokens": 10, "output_tokens": 5, "stop_reason": "end_turn",
+                   "thought": False}
     assert sent[-1]["thinking"] == {"type": "disabled"} and sent[-1]["timeout"] == 30
+    # DeepSeek 也关(V4 默认开着思考, 思考算在 max_tokens 里): 太子的廉价档、门下的长上下文档都发
     v.complete(stage="menxia", model=LONGCTX_JUDGE_MODEL, system="s", user="u", max_tokens=100)
-    assert "thinking" not in sent[-1]
+    assert sent[-1]["thinking"] == {"type": "disabled"}
+    v.complete(stage="taizi", model=CHEAP_MODEL, system="s", user="u", max_tokens=100)
+    assert sent[-1]["thinking"] == {"type": "disabled"}
     reject["on"] = True
     v.complete(stage="revise", model=PRIMARY_MODEL, system="s", user="u", max_tokens=100)
     assert "thinking" in sent[-2] and "thinking" not in sent[-1]
     v.complete(stage="revise", model=PRIMARY_MODEL, system="s", user="u", max_tokens=100)
     assert "thinking" not in sent[-1]                                  # 进程内记住了, 不再发
     omit = VendorLLM(timeout_seconds=30, kimi_thinking="omit")
-    monkeypatch.setattr(llm_mod, "_THINKING_REJECTED", threading.Event())
+    monkeypatch.setattr(llm_mod, "_THINKING_REJECTED", fresh_rejected())
+    reject["on"] = False
     omit.complete(stage="zhongshu", model=PRIMARY_MODEL, system="s", user="u", max_tokens=100)
     assert "thinking" not in sent[-1]
+    omit.complete(stage="taizi", model=CHEAP_MODEL, system="s", user="u", max_tokens=100)
+    assert "thinking" not in sent[-1]
+
+
+def test_vendor_llm_thinking_rejection_is_remembered_per_vendor(monkeypatch):
+    """一家的端点不认 thinking 字段, 只对那一家不再发; 另一家照发。"""
+    import pipeline.agents as agents
+    from context_card import llm as llm_mod
+
+    sent: list[dict] = []
+
+    class _Messages:
+        def create(self, **kw):
+            sent.append(kw)
+            if "thinking" in kw and kw["model"] == PRIMARY_MODEL:
+                raise _BadThinking("unknown field: thinking")
+            return _Resp('{"ok": true}')
+
+    class _Client:
+        messages = _Messages()
+
+    monkeypatch.setattr(agents, "get_client_for_model", lambda m: _Client())
+    rejected = fresh_rejected()
+    monkeypatch.setattr(llm_mod, "_THINKING_REJECTED", rejected)
+    v = VendorLLM(timeout_seconds=30)
+    v.complete(stage="zhongshu", model=PRIMARY_MODEL, system="s", user="u", max_tokens=100)
+    assert "thinking" in sent[-2] and "thinking" not in sent[-1]
+    assert rejected["kimi"].is_set() and not rejected["deepseek"].is_set()
+    v.complete(stage="taizi", model=CHEAP_MODEL, system="s", user="u", max_tokens=100)
+    assert sent[-1]["thinking"] == {"type": "disabled"}                # DeepSeek 不受连累
+    v.complete(stage="zhongshu", model=PRIMARY_MODEL, system="s", user="u", max_tokens=100)
+    assert "thinking" not in sent[-1]
+
+
+def test_vendor_llm_reports_thinking_blocks_and_truncation(monkeypatch):
+    """回应里只有思考块、正文是空的、写到了上限: text 为空, stop_reason=max_tokens, thought=True。"""
+    import pipeline.agents as agents
+    from context_card import llm as llm_mod
+
+    class _Thinking:
+        type = "thinking"
+        thinking = "……"
+
+    class _Cut:
+        stop_reason = "max_tokens"
+        usage = _Usage()
+        content = [_Thinking(), _Block("")]
+
+    class _Messages:
+        def create(self, **kw):
+            return _Cut()
+
+    class _Client:
+        messages = _Messages()
+
+    monkeypatch.setattr(agents, "get_client_for_model", lambda m: _Client())
+    monkeypatch.setattr(llm_mod, "_THINKING_REJECTED", fresh_rejected())
+    out = VendorLLM(timeout_seconds=30).complete(stage="taizi", model=CHEAP_MODEL, system="s", user="u",
+                                                 max_tokens=100)
+    assert out["text"] == "" and out["stop_reason"] == "max_tokens" and out["thought"] is True
 
 
 def test_vendor_llm_maps_missing_key_to_not_configured(monkeypatch):
@@ -1148,7 +1283,7 @@ def test_vendor_llm_makes_one_request_and_never_logs_the_vendor_error_text(monke
         messages = _Messages()
 
     monkeypatch.setattr(agents, "get_client_for_model", lambda m: _Client())
-    monkeypatch.setattr(llm_mod, "_THINKING_REJECTED", threading.Event())
+    monkeypatch.setattr(llm_mod, "_THINKING_REJECTED", fresh_rejected())
     with caplog.at_level(logging.DEBUG):
         with pytest.raises(LLMError) as ei:
             VendorLLM(timeout_seconds=30).complete(stage="zhongshu", model=PRIMARY_MODEL, system="s", user="u",
