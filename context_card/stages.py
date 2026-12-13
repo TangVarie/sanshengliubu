@@ -320,15 +320,17 @@ class _Caller:
                 raise BudgetExceeded()
             text = str(r.get("text") or "")
             data = _extract_json(text) if text else {"_parse_error": "empty"}
-            ok = isinstance(data, dict) and "_parse_error" not in data
+            extracted = isinstance(data, dict) and "_parse_error" not in data
+            ok = extracted
             if ok and parse is not None:
                 try:
                     return parse(data)
                 except ValueError:
                     ok = False
-            if not ok and cut:
-                # 写到上限被截断: 同样的输入、同样的上限再调一次多半还截断, 不白花第二次。上限是被这一版剩下的
-                # 预算压低的 → 算 budget(修订那一步走「付不起就不修」); 否则 truncated(系统问题, 重传没用)。
+            if not extracted and cut:
+                # 写到上限被截断、JSON 拿不出来: 同样的输入、同样的上限再调一次多半还截断, 不白花第二次。上限是被
+                # 这一版剩下的预算压低的 → 算 budget(修订那一步走「付不起就不修」); 否则 truncated(系统问题, 重传没用)。
+                # JSON 拿得出来、只是内容读不懂(门下的 verdict 不对)的, 哪怕也写到了上限, 照旧当坏 JSON 重调一次。
                 self.ledger.mark_last("truncated")
                 if max_tokens < int(self.settings.stage_max_tokens[stage]):
                     raise BudgetExceeded()

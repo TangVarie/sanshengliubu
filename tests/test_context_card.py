@@ -319,6 +319,18 @@ def test_truncated_revision_under_a_squeezed_cap_keeps_the_gated_card():
     assert r["run"]["stages"][-1]["class"] == "truncated" and r["run"]["stages"][-1]["cut"] is True
 
 
+def test_complete_but_unreadable_json_at_the_cap_still_gets_its_retry():
+    """门下: JSON 是完整的、只是 verdict 读不懂, 后面又写到了上限 —— 不算截断, 照旧当坏 JSON 重调一次。"""
+    bad = {"__text__": '{"verdict": "needs_revision", "issues": []} 以下是补充说明：门下认为', "__stop__": "max_tokens"}
+    db = make_env()
+    llm = FakeLLM(script(menxia=[bad, APPROVE]))
+    assert make_runner(db, llm).tick() == "ready"
+    assert llm.stages() == ["taizi", "zhongshu", "menxia", "menxia"]
+    r = row(db)
+    assert r["run"]["json_retries"] == 1
+    assert r["run"]["stages"][2]["class"] == "invalid_json" and r["run"]["stages"][2]["cut"] is True
+
+
 def test_untruncated_stages_carry_no_cut_or_thought_keys():
     db = make_env()
     llm = FakeLLM(script())
