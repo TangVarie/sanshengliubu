@@ -2,8 +2,8 @@
 
 为什么不直接用 kimi_client._call_kimi_raw: 那是辅助层的同步路径, 请求超时钉在
 KIMI_ASSIST_TIMEOUT_SECONDS(120s, 给页面上等着的人用), 也没法传 thinking 参数。
-背景卡是后台任务, 中书一次要吐几千 token, 而且要显式关 thinking(Kimi 和 DeepSeek 两家都关)。所以这里只把
-同一套积木重新拼一遍:
+背景卡是后台任务, 中书一次要吐几千 token, 而且要按岗位管 thinking(太子、门下的 DeepSeek 开, 其余显式关)。
+所以这里只把同一套积木重新拼一遍:
   · 路由     pipeline.agents.get_client_for_model(同一份 vendor 路由, 不复制 base_url)
   · 瞬时错误 pipeline.llm_retry._is_transient 的指纹(欠费不算瞬时); 但**不用** call_with_retry:
              它重试时把报错正文前 200 字打进日志, 而且重试的那几次不进账本。这里一次 complete() 只发一次
@@ -23,6 +23,7 @@ import logging
 import threading
 from typing import Any, Protocol
 
+from context_card.settings import THINKING_STAGES
 from pipeline.logger_utils import mask_secrets
 
 logger = logging.getLogger("context_card.llm")
@@ -39,11 +40,14 @@ _BALANCE_MARKERS = (
     "insufficient_user_quota", "余额不足", "欠费",
 )
 
-# 显式发 thinking={"type":"disabled"} 的厂家。两家的 anthropic-compat 端点都认这个字段。
-# DeepSeek V4 Flash / Pro 默认开着思考, 思考的 token 算在 max_tokens 里: 不关的话太子(上限 6000)
-# 一次就被思考吃满, 正文 JSON 写一半就截断, 两次都 invalid_json(12-13 HATHERINE 两版都是这样没整理成的)。
+# 不思考的岗位上显式发 thinking={"type":"disabled"} 的厂家。两家的 anthropic-compat 端点都认这个字段。
+# DeepSeek V4 Flash / Pro 默认开着思考, 思考的 token 算在 max_tokens 里: 12-13 HATHERINE 两版都是太子(当时上限
+# 6000)被思考吃满、正文 JSON 写一半截断没整理成的。owner 定太子、门下照样思考, 上限放大(settings.THINKING_STAGES、
+# stage_max_tokens); 中书、修订不思考, 它们内容过滤换到 DeepSeek 时也得显式关, 不然 6000 的上限一样会被吃满。
 # pipeline/agents/__init__.py 里「DeepSeek 端点不理 thinking」那段注释说的是主流水线, 这里不照它。
 _THINKING_OFF_VENDORS = ("kimi", "deepseek")
+# 开思考的岗位上, 这几家不发 thinking 字段(= 它默认的思考)。Kimi 在哪个岗位都不思考。
+_THINKING_ON_VENDORS = ("deepseek",)
 # 某一家的端点若不认这个字段, 第一次 400 之后整个进程对**那一家**都不再发(按家分开记, 一家不认不连累另一家)。
 _THINKING_REJECTED: dict[str, threading.Event] = {v: threading.Event() for v in _THINKING_OFF_VENDORS}
 # 墙钟上限 = 单次请求超时 + 这么多秒。
@@ -70,8 +74,8 @@ class LLMClient(Protocol):
     def complete(self, *, stage: str, model: str, system: str, user: str,
                  max_tokens: int) -> dict[str, Any]:
         """返回 {"text", "input_tokens", "output_tokens", "stop_reason", "thought"}; 失败抛 LLMError。
-        stop_reason == "max_tokens": 写到输出上限被截断了。thought: 回应里有思考块(发了 disabled 还在思考
-        = 端点没理这个字段)。"""
+        stop_reason == "max_tokens": 写到输出上限被截断了。thought: 回应里有思考块(太子、门下本该有; 别的岗位
+        有 = 发了 disabled 端点没理)。思考块的内容从不拿出来, 只看有没有。"""
 
 
 _TRANSIENT_STATUS = frozenset({408, 409, 425, 429, 500, 502, 503, 504, 529})
@@ -107,11 +111,14 @@ def _thinking_rejected(exc: BaseException) -> bool:
 class VendorLLM:
     """真实调用。按模型名走 Kimi / DeepSeek 的 anthropic-compat 端点。一次 complete() = 一次请求
     (只有「端点不认 thinking 参数」的 400 会不带这个参数再发一次, 400 不计费); 不在这里重试。
-    kimi_thinking 这个名字是历史原因: disabled 现在对 Kimi 和 DeepSeek 都发, omit 两家都不发。"""
+    think_stages 里的岗位落在 DeepSeek 上: 不发 thinking 字段, 让它思考。其余: kimi_thinking=disabled 时显式关
+    (这个名字是历史原因, Kimi 和 DeepSeek 都关), omit 时不发。"""
 
-    def __init__(self, *, timeout_seconds: float, kimi_thinking: str = "disabled"):
+    def __init__(self, *, timeout_seconds: float, kimi_thinking: str = "disabled",
+                 think_stages: tuple[str, ...] = THINKING_STAGES):
         self.timeout = float(timeout_seconds)
         self.kimi_thinking = kimi_thinking
+        self.think_stages = tuple(think_stages)
 
     def complete(self, *, stage: str, model: str, system: str, user: str,
                  max_tokens: int) -> dict[str, Any]:
@@ -128,8 +135,9 @@ class VendorLLM:
             client = with_options(max_retries=0)
 
         vendor = _model_vendor(model)
+        thinks = vendor in _THINKING_ON_VENDORS and stage in self.think_stages
         rejected = _THINKING_REJECTED.get(vendor)
-        send_thinking = (rejected is not None and self.kimi_thinking == "disabled"
+        send_thinking = (not thinks and rejected is not None and self.kimi_thinking == "disabled"
                          and not rejected.is_set())
 
         def _request(with_thinking: bool):

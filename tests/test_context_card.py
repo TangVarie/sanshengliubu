@@ -4,7 +4,7 @@
 JSON 坏了重调一次 / 两次失败、内容过滤换家、D1 丢引文对不上的、D2 删无出处数字、
 他牌换「某品牌」、资料里的注入、受监管品类的基线红线、资料太少不调模型、加权 token 上限、
 月度上限、僵尸回收、CAS 只有一个赢家、CONTEXT_JOBS 关时线程不起、日志与 run 里没有资料文字、
-不合格的卡不落 ready、认领被收回时写回落空、Kimi 关 thinking 的参数。
+不合格的卡不落 ready、认领被收回时写回落空、按岗位开 / 关 thinking 的参数、加权 token 按各家实价。
 复审修复(12-01):数字符号与否定词的引文核对、卡上存资料原文、事实文字只认自己的出处、
 红线给客户留位置 / 标志词收紧、一行僵尸不挡全队(024 的唯一索引)、拿不掉的硬伤、修订后按内容认硬伤、
 写作台 deskcore/context.py 的卡片契约(品类来源 / F1–F12 / 红线 ≤8 / 渲染预算)、门下判词读不懂当坏 JSON、
@@ -29,7 +29,7 @@ from context_card import checks, stages
 from context_card.llm import LLMError, VendorLLM, classify
 from context_card.runner import REFUND_SLACK
 from context_card.runner import ContextRunner, start_context_thread
-from context_card.settings import Settings, load
+from context_card.settings import PRICE_PER_M, THINKING_STAGES, Settings, cost_usd, load, weighted_tokens
 from context_card.store import ContextStore, key_role, month_start_iso
 from ctx_fakes import FakeDB, FakeLLM, content_filter
 from pipeline.config import CHEAP_MODEL, LONGCTX_JUDGE_MODEL, PRIMARY_MODEL
@@ -190,8 +190,10 @@ def test_happy_path_three_calls_and_cost_accounting():
     for s in run["stages"]:
         assert set(s) == {"stage", "model", "in", "out", "ms", "cost_usd", "ok", "class", "est"}
         assert s["in"] == 1200 and s["out"] == 800 and s["cost_usd"] > 0 and s["est"] is False
-    assert run["weighted_tokens"] == 3 * int(1200 + 4.2 * 800)
+    assert run["weighted_tokens"] == sum(weighted_tokens(m, 1200, 800)
+                                         for m in (CHEAP_MODEL, PRIMARY_MODEL, LONGCTX_JUDGE_MODEL))
     assert abs(run["cost_usd"] - sum(s["cost_usd"] for s in run["stages"])) < 1e-6
+    assert run["stages"][0]["cost_usd"] == round(cost_usd(CHEAP_MODEL, 1200, 800), 6)     # 按背景卡自己的实价表
     d = run["dropped"]
     assert d["d1_quote_miss"] == 1 and d["d1_quote_ellipsis"] == 1
     assert d["d1_digits"] == 1 and d["d1_quote_short"] == 1
@@ -308,7 +310,7 @@ def test_truncated_revision_under_a_squeezed_cap_keeps_the_gated_card():
     make_runner(make_env(), probe).tick()
     rev = [c for c in probe.calls if c["stage"] == "revise"][0]
     est_in = int(len(stages.prompt("revise") + rev["user"]) * stages._TOKENS_PER_CHAR)
-    spent = 3 * int(1200 + stages.OUTPUT_WEIGHT * 800)
+    spent = sum(weighted_tokens(m, 1200, 800) for m in (CHEAP_MODEL, PRIMARY_MODEL, LONGCTX_JUDGE_MODEL))
     db = make_env()
     llm = FakeLLM(script(zhongshu=[d], menxia=[menxia], revise=[cut]))
     assert make_runner(db, llm, settings(max_weighted_tokens=spent + est_in + 10_000)).tick() == "ready"
@@ -320,14 +322,14 @@ def test_truncated_revision_under_a_squeezed_cap_keeps_the_gated_card():
 
 
 def test_truncated_menxia_at_its_own_cap_fails_as_truncated():
-    """门下(DeepSeek V4 Pro, 上限 3000, 走 parse)写到自己的上限、JSON 不完整: truncated, 不重调。
-    比的是门下自己的上限(3000), 不是别的岗位的 6000 —— 比错了会被误算成 budget。"""
+    """门下(DeepSeek V4 Pro, 开思考, 上限 16000, 走 parse)写到自己的上限、JSON 不完整: truncated, 不重调。
+    比的是门下自己的上限(16000), 不是太子的 20000 —— 比错了会被误算成 budget。"""
     db = make_env()
     llm = FakeLLM(script(menxia=[{"__text__": '{"verdict": "revise", "issues": [{"path": "facts[0]", "sev',
                                   "__stop__": "max_tokens"}, APPROVE]))
     assert make_runner(db, llm).tick() == "failed"
     assert llm.stages() == ["taizi", "zhongshu", "menxia"]
-    assert llm.calls[-1]["max_tokens"] == settings().stage_max_tokens["menxia"] == 3000
+    assert llm.calls[-1]["max_tokens"] == settings().stage_max_tokens["menxia"] == 16000
     r = row(db)
     assert r["error_class"] == "truncated" and r["run"]["json_retries"] == 0
     assert r["run"]["stages"][-1]["class"] == "truncated" and r["run"]["stages"][-1]["cut"] is True
@@ -391,7 +393,7 @@ def test_balance_error_fails_without_requeue():
 
 def test_budget_cap_stops_and_makes_no_further_calls():
     db = make_env()
-    llm = FakeLLM(script(taizi=[dict(TAIZI_OK, __usage__=(140_000, 5_000))]))
+    llm = FakeLLM(script(taizi=[dict(TAIZI_OK, __usage__=(420_000, 20_000))]))
     assert make_runner(db, llm).tick() == "failed"
     assert len(llm.calls) == 1
     r = row(db)
@@ -401,12 +403,14 @@ def test_budget_cap_stops_and_makes_no_further_calls():
 def test_budget_preflight_blocks_call_that_cannot_fit():
     db = make_env()
     llm = FakeLLM(script())
-    assert make_runner(db, llm, settings(max_weighted_tokens=4000)).tick() == "failed"
+    # 太子哪怕输入是 0, 也付不起 1000 个输出 token
+    tight = weighted_tokens(CHEAP_MODEL, 0, stages._MIN_OUTPUT_TOKENS) - 1
+    assert make_runner(db, llm, settings(max_weighted_tokens=tight)).tick() == "failed"
     assert llm.calls == [] and row(db)["error_class"] == "budget"
 
 
 def test_revision_unaffordable_keeps_gated_card_and_drops_hard_issues():
-    menxia = {"__usage__": (20_000, 0), "verdict": "revise", "issues": [
+    menxia = {"__usage__": (16_000, 0), "verdict": "revise", "issues": [
         {"path": "directions[2].angle", "severity": "hard", "problem": "没有资料支撑", "fix": "删掉"}]}
     d = draft_ok()
     d["directions"].append({"name": "第四个方向", "angle": "换季时给同事带一瓶的小场景", "fact_ids": ["F1"]})
@@ -740,7 +744,7 @@ def test_llm_error_text_is_only_the_class():
     assert classify(_E("nope")).cls == "auth"
 
 
-# ── Kimi / DeepSeek 关 thinking ──────────────────────────────────────
+# ── thinking: 太子、门下的 DeepSeek 开, 其余显式关 ─────────────────────
 def fresh_rejected() -> dict:
     from context_card import llm as llm_mod
 
@@ -795,10 +799,25 @@ def test_vendor_llm_disables_kimi_thinking_and_falls_back(monkeypatch):
     assert out == {"text": '{"ok": true}', "input_tokens": 10, "output_tokens": 5, "stop_reason": "end_turn",
                    "thought": False}
     assert sent[-1]["thinking"] == {"type": "disabled"} and sent[-1]["timeout"] == 30
-    # DeepSeek 也关(V4 默认开着思考, 思考算在 max_tokens 里): 太子的廉价档、门下的长上下文档都发
+    # 太子、门下落在 DeepSeek 上: 不发 thinking 字段 = 它默认的思考(12-13 owner 定开)
+    assert THINKING_STAGES == ("taizi", "menxia")
     v.complete(stage="menxia", model=LONGCTX_JUDGE_MODEL, system="s", user="u", max_tokens=100)
-    assert sent[-1]["thinking"] == {"type": "disabled"}
+    assert "thinking" not in sent[-1]
     v.complete(stage="taizi", model=CHEAP_MODEL, system="s", user="u", max_tokens=100)
+    assert "thinking" not in sent[-1]
+    # 这两步内容过滤换到 Kimi: 不思考
+    v.complete(stage="taizi", model=PRIMARY_MODEL, system="s", user="u", max_tokens=100)
+    assert sent[-1]["thinking"] == {"type": "disabled"}
+    v.complete(stage="menxia", model=PRIMARY_MODEL, system="s", user="u", max_tokens=100)
+    assert sent[-1]["thinking"] == {"type": "disabled"}
+    # 中书、修订内容过滤换到 DeepSeek: 也显式关(它们的上限只有 6000, 不关会被思考吃满)
+    v.complete(stage="zhongshu", model=LONGCTX_JUDGE_MODEL, system="s", user="u", max_tokens=100)
+    assert sent[-1]["thinking"] == {"type": "disabled"}
+    v.complete(stage="revise", model=LONGCTX_JUDGE_MODEL, system="s", user="u", max_tokens=100)
+    assert sent[-1]["thinking"] == {"type": "disabled"}
+    # think_stages 给空: 哪儿都不思考(回到 12-13 之前「四步都关」的样子)
+    off = VendorLLM(timeout_seconds=30, think_stages=())
+    off.complete(stage="taizi", model=CHEAP_MODEL, system="s", user="u", max_tokens=100)
     assert sent[-1]["thinking"] == {"type": "disabled"}
     reject["on"] = True
     v.complete(stage="revise", model=PRIMARY_MODEL, system="s", user="u", max_tokens=100)
@@ -811,6 +830,8 @@ def test_vendor_llm_disables_kimi_thinking_and_falls_back(monkeypatch):
     omit.complete(stage="zhongshu", model=PRIMARY_MODEL, system="s", user="u", max_tokens=100)
     assert "thinking" not in sent[-1]
     omit.complete(stage="taizi", model=CHEAP_MODEL, system="s", user="u", max_tokens=100)
+    assert "thinking" not in sent[-1]
+    omit.complete(stage="revise", model=LONGCTX_JUDGE_MODEL, system="s", user="u", max_tokens=100)
     assert "thinking" not in sent[-1]
 
 
@@ -838,7 +859,7 @@ def test_vendor_llm_thinking_rejection_is_remembered_per_vendor(monkeypatch):
     v.complete(stage="zhongshu", model=PRIMARY_MODEL, system="s", user="u", max_tokens=100)
     assert "thinking" in sent[-2] and "thinking" not in sent[-1]
     assert rejected["kimi"].is_set() and not rejected["deepseek"].is_set()
-    v.complete(stage="taizi", model=CHEAP_MODEL, system="s", user="u", max_tokens=100)
+    v.complete(stage="revise", model=LONGCTX_JUDGE_MODEL, system="s", user="u", max_tokens=100)
     assert sent[-1]["thinking"] == {"type": "disabled"}                # DeepSeek 不受连累
     v.complete(stage="zhongshu", model=PRIMARY_MODEL, system="s", user="u", max_tokens=100)
     assert "thinking" not in sent[-1]
@@ -855,7 +876,7 @@ def test_vendor_llm_deepseek_rejection_falls_back_for_deepseek_only(monkeypatch,
     class _Messages:
         def create(self, **kw):
             sent.append(kw)
-            if "thinking" in kw and kw["model"] == CHEAP_MODEL:
+            if "thinking" in kw and kw["model"] in (CHEAP_MODEL, LONGCTX_JUDGE_MODEL):
                 raise _BadThinking("SECRET-VENDOR-TEXT unsupported parameter: thinking")
             return _Resp('{"ok": true}')
 
@@ -867,13 +888,16 @@ def test_vendor_llm_deepseek_rejection_falls_back_for_deepseek_only(monkeypatch,
     monkeypatch.setattr(llm_mod, "_THINKING_REJECTED", rejected)
     v = VendorLLM(timeout_seconds=30)
     with caplog.at_level(logging.WARNING, logger="context_card.llm"):
-        out = v.complete(stage="taizi", model=CHEAP_MODEL, system="s", user="u", max_tokens=100)
+        out = v.complete(stage="zhongshu", model=LONGCTX_JUDGE_MODEL, system="s", user="u", max_tokens=100)
     assert out["text"] == '{"ok": true}'
     assert "thinking" in sent[-2] and "thinking" not in sent[-1]
     assert rejected["deepseek"].is_set() and not rejected["kimi"].is_set()
     assert "deepseek" in caplog.text and "SECRET-VENDOR-TEXT" not in caplog.text
-    v.complete(stage="menxia", model=LONGCTX_JUDGE_MODEL, system="s", user="u", max_tokens=100)
+    v.complete(stage="revise", model=LONGCTX_JUDGE_MODEL, system="s", user="u", max_tokens=100)
     assert "thinking" not in sent[-1]                                  # 同一家, 进程内记住了
+    n = len(sent)
+    v.complete(stage="taizi", model=CHEAP_MODEL, system="s", user="u", max_tokens=100)
+    assert len(sent) == n + 1 and "thinking" not in sent[-1]           # 开思考的岗位本来就不发, 一次就过
     v.complete(stage="zhongshu", model=PRIMARY_MODEL, system="s", user="u", max_tokens=100)
     assert sent[-1]["thinking"] == {"type": "disabled"}                # Kimi 不受连累
 
@@ -1363,18 +1387,55 @@ def test_transient_errors_are_retried_and_every_attempt_is_charged(monkeypatch):
         (False, "vendor_error", False), (False, "timeout", True), (True, None, False)]
     assert zs[0]["in"] == 0 and zs[1]["in"] > 0 and zs[1]["out"] == llm.calls[2]["max_tokens"]
     assert run["transient_retries"] == 2 and run["llm_calls"] == 5
-    assert run["weighted_tokens"] == sum(int(s["in"] + 4.2 * s["out"]) for s in run["stages"])
+    assert run["weighted_tokens"] == sum(weighted_tokens(s["model"], s["in"], s["out"]) for s in run["stages"])
 
 
 def test_default_cap_keeps_a_build_under_one_yuan():
-    from pipeline.config import COST_PER_1M_INPUT, COST_PER_1M_OUTPUT
+    from context_card.settings import WEIGHT_UNIT_PER_M
 
     cap = load().max_weighted_tokens
     assert cap == Settings().max_weighted_tokens == 145_000
     fx = 7.2
-    worst_in = cap * COST_PER_1M_INPUT[PRIMARY_MODEL] / 1e6 * fx
-    worst_out = cap / 4.2 * COST_PER_1M_OUTPUT[PRIMARY_MODEL] / 1e6 * fx
-    assert max(worst_in, worst_out) <= 1.0
+    assert cap * WEIGHT_UNIT_PER_M / 1e6 * fx <= 1.0              # 加权 token 就是钱: 上限 = 最多花这么多
+    # 不管花在哪一家、输入还是输出, 加权 × 单位 = 实价
+    for m in (CHEAP_MODEL, PRIMARY_MODEL, LONGCTX_JUDGE_MODEL, "some-unknown-model"):
+        for i, o in ((10_000, 0), (0, 10_000), (3000, 7000)):
+            assert abs(weighted_tokens(m, i, o) * WEIGHT_UNIT_PER_M / 1e6 - cost_usd(m, i, o)) < 1e-6
+
+
+def test_every_stage_model_is_priced_and_unknown_models_are_priced_high():
+    """换了档位常量(换模型)却没补实价表, 这里会红: 不能拿一个不知道的价去算预算。"""
+    from pipeline.config import COST_PER_1M_INPUT, COST_PER_1M_OUTPUT
+
+    for primary, alt in Settings().stage_models.values():
+        assert primary in PRICE_PER_M and alt in PRICE_PER_M
+    assert PRICE_PER_M[PRIMARY_MODEL] == (COST_PER_1M_INPUT[PRIMARY_MODEL], COST_PER_1M_OUTPUT[PRIMARY_MODEL])
+    assert weighted_tokens(PRIMARY_MODEL, 1000, 0) == 1000                 # 单位就是 Kimi 的一个输入 token
+    assert weighted_tokens(PRIMARY_MODEL, 0, 1000) == 4211                 # 输出 ≈ 4.2 倍
+    top_in = max(p[0] for p in PRICE_PER_M.values())
+    top_out = max(p[1] for p in PRICE_PER_M.values())
+    assert cost_usd("some-unknown-model", 1_000_000, 1_000_000) == pytest.approx(top_in + top_out)
+
+
+def test_thinking_sized_output_on_deepseek_no_longer_eats_the_budget_at_kimi_price():
+    """太子开思考写满 18000 输出: 按 DeepSeek 实价约 2.4 万加权, 不再按 Kimi 的 4.2 倍算成 7.8 万。
+    门下(Pro)在剩下的预算里照样拿得到满上限 16000。"""
+    ledger = stages.Ledger(145_000)
+    ledger.record(stage="taizi", model=CHEAP_MODEL, input_tokens=3000, output_tokens=18_000)
+    assert ledger.weighted == weighted_tokens(CHEAP_MODEL, 3000, 18_000) < 25_000
+    ledger.record(stage="zhongshu", model=PRIMARY_MODEL, input_tokens=8000, output_tokens=4000)
+    assert ledger.preflight(20_000, 16_000, LONGCTX_JUDGE_MODEL) == 16_000
+    # 按 12-13 之前的算法(不管哪一家, 输出都按 Kimi 的 4.2 倍), 太子这一下就是 7.8 万
+    assert weighted_tokens(PRIMARY_MODEL, 3000, 18_000) > 78_000
+    # 发之前的预检也按这次要发的那个模型的价: 同样剩 3 万, DeepSeek Flash 能写满 20000, Kimi 只够 7125
+    fresh = stages.Ledger(30_000)
+    assert fresh.preflight(0, 20_000, CHEAP_MODEL) == 20_000
+    assert fresh.preflight(0, 20_000, PRIMARY_MODEL) == 7125
+    assert fresh.preflight(10_000, 20_000, LONGCTX_JUDGE_MODEL) == int((30_000 - 10_000 * 1.32 / 0.95) / (3.96 / 0.95))
+    # 上限和超时跟着思考放大
+    st = Settings()
+    assert st.stage_max_tokens == {"taizi": 20000, "zhongshu": 6000, "menxia": 16000, "revise": 6000}
+    assert st.call_timeout_seconds == load().call_timeout_seconds == 600.0
 
 
 # ── 被打断的认领退还 / 令牌守卫 ───────────────────────────────────────
@@ -1412,7 +1473,8 @@ def test_claim_lost_mid_build_is_refunded():
     assert llm.stages() == ["taizi", "zhongshu"]                    # 发现收回就不再调门下
     run = row(db)["run"]
     assert row(db)["status"] == "pending" and run["refunded"] == 1
-    assert run["llm_calls"] == 2 and run["weighted_tokens"] == 2 * int(1200 + 4.2 * 800)   # 这一单的花费照记
+    assert run["llm_calls"] == 2 and run["weighted_tokens"] == (                          # 这一单的花费照记
+        weighted_tokens(CHEAP_MODEL, 1200, 800) + weighted_tokens(PRIMARY_MODEL, 1200, 800))
 
 
 def test_stopping_requeues_without_using_up_attempts():
@@ -1748,11 +1810,12 @@ def test_weighted_cap_covers_the_row_across_attempts(monkeypatch):
     busy = LLMError("vendor_error", status=503, transient=True)
 
     def llm_script():
-        return FakeLLM({"taizi": [dict(TAIZI_OK, __usage__=(40000, 6000))] * 2,
+        return FakeLLM({"taizi": [dict(TAIZI_OK, __usage__=(200_000, 6000))] * 2,
                         "zhongshu": [dict(draft_ok(), __usage__=(20000, 6000))] * 2,
                         "menxia": [busy, busy, busy, dict(APPROVE, __usage__=(30000, 500))]})
 
-    first = 40000 + int(4.2 * 6000) + 20000 + int(4.2 * 6000)
+    taizi = weighted_tokens(CHEAP_MODEL, 200_000, 6000)
+    first = taizi + weighted_tokens(PRIMARY_MODEL, 20000, 6000)
     db = make_env()
     llm = llm_script()
     assert make_runner(db, llm, settings(max_weighted_tokens=145_000)).tick() == "requeued"
@@ -1762,7 +1825,7 @@ def test_weighted_cap_covers_the_row_across_attempts(monkeypatch):
     assert later.tick() == "failed"                     # 第二次认领从第一次花掉的往上记, 太子一调就超了
     r = row(db)
     assert r["error_class"] == "budget" and r["run"]["prior_weighted"] == first and r["run"]["prior_calls"] == 5
-    assert r["run"]["weighted_tokens"] == first + 40000 + int(4.2 * 6000)
+    assert r["run"]["weighted_tokens"] == first + taizi
     assert r["run"]["llm_calls"] == len(llm.calls) == 6                       # run 里的就是真花掉的
     # 上限够: 第二次落 ready, 写回的是整行累计
     db2 = make_env()
@@ -1772,7 +1835,7 @@ def test_weighted_cap_covers_the_row_across_attempts(monkeypatch):
                        clock=lambda: NOW + timedelta(minutes=5)).tick() == "ready"
     run = row(db2)["run"]
     assert run["llm_calls"] == len(llm2.calls) == 8 and run["prior_calls"] == 5
-    assert run["weighted_tokens"] == 2 * first + 30000 + int(4.2 * 500)
+    assert run["weighted_tokens"] == 2 * first + weighted_tokens(LONGCTX_JUDGE_MODEL, 30000, 500)
     assert len(run["stages"]) == 3                                            # stages 只列这一次认领的请求
 
 
@@ -1835,6 +1898,11 @@ def test_heartbeat_writes_the_spend_so_far():
     snap = seen[0]                                     # 进程这时被强杀, 下一次认领也知道这一行花掉了多少
     assert snap["llm_calls"] == 2 and [s["class"] for s in snap["stages"]] == [None, "in_flight"]
     assert snap["attempt"] == 1 and snap["refunded"] == 0
+    # 路上的那个(中书, Kimi)按它自己的价、按「输入估算 + 输出上限」算进加权
+    fly = snap["stages"][1]
+    assert fly["model"] == PRIMARY_MODEL and fly["out"] == settings().stage_max_tokens["zhongshu"]
+    assert snap["weighted_tokens"] == sum(weighted_tokens(s["model"], s["in"], s["out"]) for s in snap["stages"])
+    assert snap["weighted_tokens"] != snap["stages"][0]["in"] + int(4.2 * 800) + fly["in"] + int(4.2 * fly["out"])
 
 
 def test_no_new_claim_once_the_worker_is_stopping():

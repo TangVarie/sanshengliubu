@@ -9,8 +9,8 @@
   invalid_json   同一岗位连续两次拿不到合法 JSON(只重调, 从不修补); 门下的 verdict 不是 approve / revise、
                  或者 revise 却没有一条读得懂的 issue, 也算
   truncated      输出写到上限被截断(stop_reason=max_tokens)、JSON 不完整: 不重调(同样的输入和上限多半还截断),
-                 立即停。是系统这边的问题(上限定小了 / 端点没关思考), 重传没用。上限是被这一版剩下的预算压低的,
-                 算 budget 不算 truncated
+                 立即停。是系统这边的问题(太子、门下思考得太长把上限吃满 / 上限定小了), 重传没用。
+                 上限是被这一版剩下的预算压低的, 算 budget 不算 truncated
   content_filter 两家都拒
   balance / auth / not_configured   要人处理的账户问题
   timeout / vendor_error / bad_request   调用失败(前两种可再认领一次)
@@ -37,7 +37,7 @@ from typing import Any, Callable
 
 from context_card import CARD_SCHEMA, checks
 from context_card.llm import LLMClient, LLMError
-from context_card.settings import OUTPUT_WEIGHT, Settings
+from context_card.settings import Settings, cost_usd, token_weights, weighted_tokens
 
 PROMPTS_DIR = Path(__file__).with_name("prompts")
 # 估算输入 token: 中文约 0.7 token/字, 提示词夹着英文键名, 取 0.9 偏保守。
@@ -108,7 +108,7 @@ def prior_spend(run: Any) -> dict:
 
 
 class Ledger:
-    """逐岗位记账: 模型、token、耗时、成本。只有数, 没有文字。
+    """逐岗位记账: 模型、token、耗时、成本。只有数, 没有文字。成本和加权 token 都按 settings.PRICE_PER_M 的实价算。
 
     加权上限管的是**一行**(这一版资料)的全部认领, 不是一次认领: ``prior`` 是这一行之前几次认领已经花掉的
     (行上 run 里的累计值), 从它往上记。写回的 weighted_tokens / cost_usd / llm_calls 都是累计值,
@@ -130,9 +130,11 @@ class Ledger:
         self.cost_usd = self.prior_cost_usd
         self.calls = self.prior_calls
 
-    def preflight(self, est_input: int, max_tokens: int) -> int:
-        room = self.cap - self.weighted - est_input
-        allowed = min(int(max_tokens), int(room / OUTPUT_WEIGHT)) if room > 0 else 0
+    def preflight(self, est_input: int, max_tokens: int, model: str) -> int:
+        """发之前: 按这个模型的实价, 剩下的预算还够写多少输出(不超过岗位上限)。不够 _MIN_OUTPUT_TOKENS 就不发。"""
+        w_in, w_out = token_weights(model)
+        room = self.cap - self.weighted - est_input * w_in
+        allowed = min(int(max_tokens), int(room / w_out)) if room > 0 else 0
         if allowed < _MIN_OUTPUT_TOKENS:
             raise BudgetExceeded()
         return allowed
@@ -140,9 +142,7 @@ class Ledger:
     @staticmethod
     def _row(stage: str, model: str, input_tokens: int, output_tokens: int, ms: int, ok: bool,
              cls: str | None, estimated: bool) -> tuple[dict, float]:
-        from pipeline.agents.kimi_client import _estimate_cost_usd
-
-        cost = _estimate_cost_usd(input_tokens, output_tokens, model) if (input_tokens or output_tokens) else 0.0
+        cost = cost_usd(model, input_tokens, output_tokens) if (input_tokens or output_tokens) else 0.0
         return {"stage": stage, "model": model, "in": int(input_tokens), "out": int(output_tokens),
                 "ms": int(ms), "cost_usd": round(cost, 6), "ok": bool(ok), "class": cls, "est": bool(estimated)}, cost
 
@@ -166,7 +166,7 @@ class Ledger:
         with self._lock:
             self._inflight = None
             self.calls += 1
-            self.weighted += int(input_tokens + OUTPUT_WEIGHT * output_tokens)
+            self.weighted += weighted_tokens(model, input_tokens, output_tokens)
             self.cost_usd += cost
             self.stages.append(row)
 
@@ -188,7 +188,7 @@ class Ledger:
             row, c = self._row(f["stage"], f["model"], f["in"], f["out"],
                                int((time.monotonic() - f["t0"]) * 1000), False, "in_flight", True)
             stages.append(row)
-            calls, weighted, cost = calls + 1, weighted + int(f["in"] + OUTPUT_WEIGHT * f["out"]), cost + c
+            calls, weighted, cost = calls + 1, weighted + weighted_tokens(f["model"], f["in"], f["out"]), cost + c
         out = {
             "stages": stages,
             "llm_calls": calls,
@@ -286,7 +286,7 @@ class _Caller:
             stop = self.should_stop()
             if stop:
                 raise StageFailed(stop)
-            max_tokens = self.ledger.preflight(est_in, self.settings.stage_max_tokens[stage])
+            max_tokens = self.ledger.preflight(est_in, self.settings.stage_max_tokens[stage], model)
             t0 = time.monotonic()
             self.ledger.begin(stage=stage, model=model, est_input=est_in, max_tokens=max_tokens)
             try:
