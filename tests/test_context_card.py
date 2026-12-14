@@ -388,7 +388,9 @@ def test_balance_error_fails_without_requeue():
     db = make_env()
     llm = FakeLLM(script(taizi=[LLMError("balance")]))
     assert make_runner(db, llm).tick() == "failed"
-    assert row(db)["error_class"] == "balance" and len(llm.calls) == 1
+    # 一家欠费先换另一家一次; 两家都欠费才失败, 不放回 pending
+    assert row(db)["error_class"] == "balance" and [c["model"] for c in llm.calls] == [CHEAP_MODEL, PRIMARY_MODEL]
+    assert row(db)["attempts"] == 1
 
 
 def test_budget_cap_stops_and_makes_no_further_calls():
@@ -1206,7 +1208,8 @@ def test_retryable_failure_with_a_newer_version_is_superseded(monkeypatch, newer
             dict(copy.deepcopy(row(db)), id="row-0002", version=2, status="pending", attempts=0))
         return LLMError("vendor_error")
 
-    runner = make_runner(db, FakeLLM(script(zhongshu=[desk_opens_v2, draft_ok()])))
+    # 这一家不通会换另一家一次(12-14): 另一家也不通, 这一步才算失败
+    runner = make_runner(db, FakeLLM(script(zhongshu=[desk_opens_v2, LLMError("vendor_error"), draft_ok()])))
     if not newer_lookup_works:
         monkeypatch.setattr(runner.store, "newer_version_exists", lambda *a: False)
     assert runner.tick() == "failed"
@@ -1806,7 +1809,10 @@ def test_vendor_llm_turns_off_the_sdk_retries(monkeypatch, mode):
         caller = stages._Caller(v, st, ledger, lambda: None, sleep=lambda s: None)
         with pytest.raises(stages.StageFailed):
             caller.json("taizi", "s", "u")
-        assert ledger.calls == len(ledger.stages) == len(hits) == stages.TRANSIENT_ATTEMPTS
+        # 这一家瞬时重试用完换另一家一次(12-14), 那一家也有自己的瞬时重试: 两家各 TRANSIENT_ATTEMPTS 次
+        assert ledger.calls == len(ledger.stages) == len(hits) == 2 * stages.TRANSIENT_ATTEMPTS
+        assert [s["model"] for s in ledger.stages] == ([CHEAP_MODEL] * stages.TRANSIENT_ATTEMPTS
+                                                       + [PRIMARY_MODEL] * stages.TRANSIENT_ATTEMPTS)
     finally:
         srv.shutdown()
         srv.server_close()
@@ -1820,7 +1826,8 @@ def test_weighted_cap_covers_the_row_across_attempts(monkeypatch):
     def llm_script():
         return FakeLLM({"taizi": [dict(TAIZI_OK, __usage__=(200_000, 6000))] * 2,
                         "zhongshu": [dict(draft_ok(), __usage__=(20000, 6000))] * 2,
-                        "menxia": [busy, busy, busy, dict(APPROVE, __usage__=(30000, 500))]})
+                        # 门下这一家三次都忙、换的另一家三次也忙(12-14 起不通会换家) → 这次认领放回 pending
+                        "menxia": [busy] * 6 + [dict(APPROVE, __usage__=(30000, 500))]})
 
     taizi = weighted_tokens(CHEAP_MODEL, 200_000, 6000)
     first = taizi + weighted_tokens(PRIMARY_MODEL, 20000, 6000)
@@ -1828,13 +1835,13 @@ def test_weighted_cap_covers_the_row_across_attempts(monkeypatch):
     llm = llm_script()
     assert make_runner(db, llm, settings(max_weighted_tokens=145_000)).tick() == "requeued"
     run1 = row(db)["run"]
-    assert run1["weighted_tokens"] == first and run1["llm_calls"] == 5 and run1["prior_weighted"] == 0
+    assert run1["weighted_tokens"] == first and run1["llm_calls"] == 8 and run1["prior_weighted"] == 0
     later = make_runner(db, llm, settings(max_weighted_tokens=145_000), clock=lambda: NOW + timedelta(minutes=5))
     assert later.tick() == "failed"                     # 第二次认领从第一次花掉的往上记, 太子一调就超了
     r = row(db)
-    assert r["error_class"] == "budget" and r["run"]["prior_weighted"] == first and r["run"]["prior_calls"] == 5
+    assert r["error_class"] == "budget" and r["run"]["prior_weighted"] == first and r["run"]["prior_calls"] == 8
     assert r["run"]["weighted_tokens"] == first + taizi
-    assert r["run"]["llm_calls"] == len(llm.calls) == 6                       # run 里的就是真花掉的
+    assert r["run"]["llm_calls"] == len(llm.calls) == 9                       # run 里的就是真花掉的
     # 上限够: 第二次落 ready, 写回的是整行累计
     db2 = make_env()
     llm2 = llm_script()
@@ -1842,7 +1849,7 @@ def test_weighted_cap_covers_the_row_across_attempts(monkeypatch):
     assert make_runner(db2, llm2, settings(max_weighted_tokens=10 ** 6),
                        clock=lambda: NOW + timedelta(minutes=5)).tick() == "ready"
     run = row(db2)["run"]
-    assert run["llm_calls"] == len(llm2.calls) == 8 and run["prior_calls"] == 5
+    assert run["llm_calls"] == len(llm2.calls) == 11 and run["prior_calls"] == 8
     assert run["weighted_tokens"] == 2 * first + weighted_tokens(LONGCTX_JUDGE_MODEL, 30000, 500)
     assert len(run["stages"]) == 3                                            # stages 只列这一次认领的请求
 
@@ -2167,3 +2174,281 @@ def test_render_budget_keeps_a_margin_below_the_desk_cap():
     card, counts = checks.apply_d2(draft, verified=verified, category=("食品饮料", "model"),
                                    baseline=checks.baseline_lines([]), brands=[], mode="partial")
     assert checks.must_render_lengths(card)["compact"] <= 470 and counts["budget_fact"] == 1
+
+
+# ── 中转端口(12-14 owner: 全部改用中转, 不再调 Kimi、DeepSeek) ──────────────────────
+RELAY_ENV = ("CONTEXT_LLM_BASE_URL", "CONTEXT_LLM_API_KEY", "CONTEXT_MODEL_THINK", "CONTEXT_MODEL_WRITE")
+RELAY_KEY = "sk-relay-test-ZQX0000"
+
+
+def _clear_relay(monkeypatch):
+    for k in RELAY_ENV:
+        monkeypatch.delenv(k, raising=False)
+
+
+def test_relay_is_used_only_when_both_variables_are_set(monkeypatch):
+    from context_card.settings import RELAY_THINK_MODEL, RELAY_WRITE_MODEL, relay_stage_models
+
+    _clear_relay(monkeypatch)
+    legacy = Settings().stage_models
+    st = load()
+    assert (st.route, st.relay_base_url, st.relay_incomplete) == ("vendors", "", False)
+    assert st.stage_models == legacy
+    monkeypatch.setenv("CONTEXT_LLM_BASE_URL", "https://relay.example.test/v1")
+    st = load()                                          # 只配了地址: 当没配, 启动日志提醒
+    assert (st.route, st.relay_incomplete) == ("vendors", True) and st.stage_models == legacy
+    monkeypatch.setenv("CONTEXT_LLM_API_KEY", RELAY_KEY)
+    st = load()
+    assert (st.route, st.relay_base_url, st.relay_incomplete) == ("relay", "https://relay.example.test/v1", False)
+    assert st.stage_models == relay_stage_models(RELAY_THINK_MODEL, RELAY_WRITE_MODEL)
+    # 走中转时四个岗位、主备两个位置都不再落到 Kimi / DeepSeek
+    used = {m for pair in st.stage_models.values() for m in pair}
+    assert used == {RELAY_THINK_MODEL, RELAY_WRITE_MODEL}
+    assert not any(m.startswith(("kimi", "deepseek")) for m in used)
+    assert {CHEAP_MODEL, PRIMARY_MODEL, LONGCTX_JUDGE_MODEL}.isdisjoint(used)
+    # 思考档放在开思考的两步, 写作档放在不思考的两步; 每一步主备不是同一个模型
+    assert {s: p[0] for s, p in st.stage_models.items()} == {
+        "taizi": RELAY_THINK_MODEL, "zhongshu": RELAY_WRITE_MODEL, "menxia": RELAY_THINK_MODEL,
+        "revise": RELAY_WRITE_MODEL}
+    assert all(a != b for a, b in st.stage_models.values())
+    # 钥匙不在 Settings 里, 地址也不进 repr
+    assert RELAY_KEY not in repr(st) and "relay.example.test" not in repr(st)
+    monkeypatch.delenv("CONTEXT_LLM_BASE_URL")
+    st = load()                                          # 只配了钥匙: 一样当没配
+    assert (st.route, st.relay_incomplete) == ("vendors", True)
+
+
+def test_relay_models_can_be_swapped_by_variable_and_bad_names_are_ignored(monkeypatch):
+    from context_card.settings import RELAY_THINK_MODEL, RELAY_WRITE_MODEL
+
+    _clear_relay(monkeypatch)
+    monkeypatch.setenv("CONTEXT_LLM_BASE_URL", "https://relay.example.test")
+    monkeypatch.setenv("CONTEXT_LLM_API_KEY", RELAY_KEY)
+    monkeypatch.setenv("CONTEXT_MODEL_THINK", "  model-a.1  ")
+    monkeypatch.setenv("CONTEXT_MODEL_WRITE", "model-b")
+    st = load()
+    assert st.stage_models["taizi"] == ("model-a.1", "model-b") and st.stage_models["zhongshu"] == ("model-b", "model-a.1")
+    monkeypatch.setenv("CONTEXT_MODEL_THINK", "bad name; rm")
+    monkeypatch.setenv("CONTEXT_MODEL_WRITE", "x" * 65)
+    st = load()
+    assert st.stage_models["taizi"] == (RELAY_THINK_MODEL, RELAY_WRITE_MODEL)
+    # 变量只在走中转时生效
+    monkeypatch.delenv("CONTEXT_LLM_API_KEY")
+    monkeypatch.setenv("CONTEXT_MODEL_THINK", "model-a")
+    assert load().stage_models == Settings().stage_models
+
+
+def test_relay_models_are_priced():
+    from context_card.settings import RELAY_THINK_MODEL, RELAY_WRITE_MODEL, price_per_m
+
+    for m in (RELAY_THINK_MODEL, RELAY_WRITE_MODEL):
+        assert m in PRICE_PER_M and price_per_m(m) == PRICE_PER_M[m]
+        p_in, p_out = PRICE_PER_M[m]
+        assert 0 < p_in < p_out
+    # 真实大小的一版(太子、门下各吃满 32000 输出、输入 3 万) 也在默认上限里
+    worst = sum(weighted_tokens(m, 30_000, 32_000) for m in (RELAY_THINK_MODEL, RELAY_THINK_MODEL)) \
+        + sum(weighted_tokens(m, 30_000, 12_000) for m in (RELAY_WRITE_MODEL, RELAY_WRITE_MODEL))
+    assert worst < Settings().max_weighted_tokens
+
+
+def test_relay_root_accepts_with_or_without_v1():
+    from context_card.llm import relay_root
+
+    assert relay_root("https://relay.example.test/v1") == "https://relay.example.test"
+    assert relay_root(" https://relay.example.test/v1/ ") == "https://relay.example.test"
+    assert relay_root("https://relay.example.test") == "https://relay.example.test"
+    assert relay_root("") == ""
+
+
+@pytest.mark.parametrize("message,status,cls,transient", [
+    ("用户额度不足, 剩余额度: 0", 403, "balance", False),
+    ("该令牌额度已用尽 TokenStatusExhausted", 403, "balance", False),
+    ("pre_consume_token_quota_failed", 403, "balance", False),
+    ("This user has reached the maximum concurrency limit (5 concurrent requests). Please retry later", 429,
+     "vendor_error", True),
+    ('Model "x" is not supported by any configured account in this group', 404, "vendor_error", False),
+    ("upstream_error", 400, "bad_request", False),
+])
+def test_relay_errors_are_classified(message, status, cls, transient):
+    class _E(Exception):
+        status_code = status
+
+    e = classify(_E(message))
+    assert (e.cls, e.transient, e.status) == (cls, transient, status)
+
+
+def test_relay_bad_request_on_one_model_swaps_to_the_other(monkeypatch):
+    """中转上一个模型被拒(上游 400 / 模型下线 404 / 额度): 换这一步的另一个模型一次。"""
+    from context_card.settings import RELAY_THINK_MODEL, RELAY_WRITE_MODEL, relay_stage_models
+
+    st = settings(stage_models=relay_stage_models(RELAY_THINK_MODEL, RELAY_WRITE_MODEL))
+    llm = FakeLLM(script(zhongshu=[LLMError("bad_request", status=400), draft_ok()]))
+    db = make_env()
+    assert make_runner(db, llm, st).tick() == "ready"
+    assert [(c["stage"], c["model"]) for c in llm.calls] == [
+        ("taizi", RELAY_THINK_MODEL), ("zhongshu", RELAY_WRITE_MODEL), ("zhongshu", RELAY_THINK_MODEL),
+        ("menxia", RELAY_THINK_MODEL)]
+    run = row(db)["run"]
+    assert run["vendor_swaps"] == 1
+    bad = [s for s in run["stages"] if not s["ok"]]
+    assert len(bad) == 1 and bad[0]["status"] == 400 and bad[0]["class"] == "bad_request"
+
+
+def test_vendor_llm_relay_goes_only_to_the_relay(monkeypatch):
+    """真起一个本地 HTTP 端口当中转: 请求打到 /v1/messages, 带的是中转的钥匙, 而且是流式(stream=true);
+    不碰原来的 vendor 路由; 不思考的岗位显式关思考、开思考的岗位不发; 用量把缓存的 token 也算进输入; SDK 自己不重试。"""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    import pipeline.agents as agents
+    from context_card import llm as llm_mod
+
+    seen: list[dict] = []
+    mode = {"status": 200}
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers.get("content-length", 0))) or b"{}")
+            seen.append({"path": self.path, "key": self.headers.get("x-api-key"), "body": body})
+            if mode["status"] != 200:
+                raw = json.dumps({"type": "error", "error": {"type": "rate_limit_error",
+                                                             "message": "maximum concurrency limit, retry later"}}).encode()
+                self.send_response(mode["status"])
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            # 走中转是流式(SSE): 和中转站回的一样, 一段一段写
+            events = [
+                ("message_start", {"type": "message_start", "message": {
+                    "id": "msg_1", "type": "message", "role": "assistant", "model": body.get("model"), "content": [],
+                    "stop_reason": None, "stop_sequence": None,
+                    "usage": {"input_tokens": 500, "output_tokens": 1, "cache_read_input_tokens": 4900,
+                              "cache_creation_input_tokens": 100}}}),
+                ("content_block_start", {"type": "content_block_start", "index": 0,
+                                         "content_block": {"type": "text", "text": ""}}),
+                ("content_block_delta", {"type": "content_block_delta", "index": 0,
+                                         "delta": {"type": "text_delta", "text": '{"ok": '}}),
+                ("content_block_delta", {"type": "content_block_delta", "index": 0,
+                                         "delta": {"type": "text_delta", "text": 'true}'}}),
+                ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+                ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                                   "usage": {"output_tokens": 40}}),
+                ("message_stop", {"type": "message_stop"}),
+            ]
+            self.send_response(200)
+            self.send_header("content-type", "text/event-stream")
+            self.end_headers()
+            for name, data in events:
+                self.wfile.write(f"event: {name}\ndata: {json.dumps(data)}\n\n".encode())
+                self.wfile.flush()
+
+    def no_vendor(m):
+        raise AssertionError("走中转时不该碰原来的路由")
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        for k in ("NO_PROXY", "no_proxy"):
+            monkeypatch.setenv(k, "127.0.0.1,localhost")
+        monkeypatch.setattr(agents, "get_client_for_model", no_vendor)
+        monkeypatch.setattr(llm_mod, "_RELAY_THINKING_REJECTED", {})
+        v = VendorLLM(timeout_seconds=30, relay_base_url=f"http://127.0.0.1:{srv.server_address[1]}/v1",
+                      relay_api_key=RELAY_KEY)
+        assert v.relay and RELAY_KEY not in repr(v)
+        out = v.complete(stage="zhongshu", model="model-b", system="s", user="u", max_tokens=100)
+        assert out["text"] == '{"ok": true}' and out["output_tokens"] == 40
+        assert out["input_tokens"] == 500 + 4900 + 100
+        assert seen[-1]["path"] == "/v1/messages" and seen[-1]["key"] == RELAY_KEY
+        assert seen[-1]["body"]["stream"] is True
+        assert seen[-1]["body"]["model"] == "model-b" and seen[-1]["body"]["thinking"] == {"type": "disabled"}
+        v.complete(stage="taizi", model="model-a", system="s", user="u", max_tokens=100)
+        assert "thinking" not in seen[-1]["body"]
+        mode["status"] = 429
+        n = len(seen)
+        with pytest.raises(LLMError) as ei:
+            v.complete(stage="menxia", model="model-a", system="s", user="u", max_tokens=100)
+        assert ei.value.transient and ei.value.status == 429 and len(seen) == n + 1
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_vendor_llm_relay_thinking_rejection_is_remembered_per_model(monkeypatch):
+    from context_card import llm as llm_mod
+
+    sent: list[dict] = []
+
+    class _Stream:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def get_final_message(self):
+            return _Resp('{"ok": true}')
+
+    class _Messages:
+        def create(self, **kw):
+            raise AssertionError("走中转用流式")
+
+        def stream(self, **kw):
+            sent.append(kw)
+            if "thinking" in kw and kw["model"] == "model-b":
+                raise _BadThinking("unknown field: thinking")
+            return _Stream()
+
+    class _Client:
+        messages = _Messages()
+
+    monkeypatch.setattr(llm_mod, "_RELAY_THINKING_REJECTED", {})
+    v = VendorLLM(timeout_seconds=30, relay_base_url="https://relay.example.test", relay_api_key=RELAY_KEY)
+    monkeypatch.setattr(v, "_client", lambda m: _Client())
+    v.complete(stage="zhongshu", model="model-b", system="s", user="u", max_tokens=100)
+    assert "thinking" in sent[-2] and "thinking" not in sent[-1]
+    v.complete(stage="revise", model="model-b", system="s", user="u", max_tokens=100)
+    assert "thinking" not in sent[-1]                                  # 这个模型记住了
+    v.complete(stage="revise", model="model-a", system="s", user="u", max_tokens=100)
+    assert sent[-1]["thinking"] == {"type": "disabled"}                # 另一个模型不受连累
+
+
+def test_runner_hands_the_relay_key_to_the_client_and_logs_only_the_route(monkeypatch, caplog):
+    from context_card import llm as llm_mod
+
+    _clear_relay(monkeypatch)
+    monkeypatch.setenv("CONTEXT_LLM_BASE_URL", "https://relay.example.test/v1")
+    monkeypatch.setenv("CONTEXT_LLM_API_KEY", RELAY_KEY)
+    made: list[dict] = []
+    ready = threading.Event()
+
+    class _Spy:
+        def __init__(self, **kw):
+            made.append(kw)
+            ready.set()
+
+        def complete(self, **kw):
+            raise LLMError("vendor_error")
+
+    monkeypatch.setattr(llm_mod, "VendorLLM", _Spy)
+    db = make_env(status="ready")
+    st = dataclasses.replace(settings(), poll_seconds=1)
+    assert st.route == "relay"
+    stop = threading.Event()
+    with caplog.at_level(logging.INFO, logger="context_card"):
+        t = start_context_thread(stop, settings=st,
+                                 store_factory=lambda: ContextStore(db.client("autowriter"), db.client("truth_vault"),
+                                                                    role="service_role"))
+        try:
+            assert ready.wait(10)
+            deadline = time.monotonic() + 5
+            while "route=" not in caplog.text and time.monotonic() < deadline:
+                time.sleep(0.02)
+        finally:
+            stop.set()
+            t.join(10)
+    assert made[0]["relay_api_key"] == RELAY_KEY and made[0]["relay_base_url"] == "https://relay.example.test/v1"
+    assert "route=relay" in caplog.text and RELAY_KEY not in caplog.text and "relay.example.test" not in caplog.text

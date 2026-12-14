@@ -1,7 +1,8 @@
 """背景卡的流水线: S0 → 太子 → D1 → 中书 → D2 → 门下 → (中书修订 → D2)。
 
 平常 3 次模型调用, 最多 4 次。补调只有三种, 每一次都单独记账(run.stages 一次一行):
-「JSON 坏了 / 门下的判词读不懂」重调一次、「内容过滤」换另一家一次、瞬时错误(超时 / 5xx / 限流)同一家最多再试两次。
+「JSON 坏了 / 门下的判词读不懂」重调一次、瞬时错误(超时 / 5xx / 限流)同一家最多再试两次、
+这一家不通(内容过滤、欠费 / 停号、钥匙、没配、请求被拒, 或瞬时重试用完)换这一步的另一家一次(那一家照样有瞬时重试)。
 没有第二轮门下: 修订后仍在的硬伤从卡上拿掉, 记进 review.unresolved(ssll v0.37.4 末轮放行)。
 硬伤按**内容**认(事实按 id, 其余按那一项的文字), 不按下标 —— 修订删了前面一项、下标挪了, 也认得出那一项还在不在。
 
@@ -11,9 +12,9 @@
   truncated      输出写到上限被截断(stop_reason=max_tokens)、JSON 不完整: 不重调(同样的输入和上限多半还截断),
                  立即停。是系统这边的问题(太子、门下思考得太长把上限吃满 / 上限定小了), 重传没用。
                  上限是被这一版剩下的预算压低的, 算 budget 不算 truncated
-  content_filter 两家都拒
-  balance / auth / not_configured   要人处理的账户问题
-  timeout / vendor_error / bad_request   调用失败(前两种可再认领一次)
+  content_filter / balance / auth / not_configured / timeout / vendor_error / bad_request
+                 两家都不通时, 记最后那一家的类别。balance / auth / not_configured 是要人处理的账户问题;
+                 timeout / vendor_error 可再认领一次
   budget         加权 token 超上限(整行累计, 含之前几次认领), 立即停, 不再发任何调用
   invalid_card   修订后的卡仍不过校验(最后一道是写作台 deskcore/context.py 的 validate 本身, 带这一版的资料原文)
                  —— 不合格的卡永远不落 ready
@@ -154,15 +155,21 @@ class Ledger:
 
     def record(self, *, stage: str, model: str, input_tokens: int = 0, output_tokens: int = 0,
                ms: int = 0, ok: bool = True, cls: str | None = None, estimated: bool = False,
-               cut: bool = False, thought: bool = False) -> None:
+               cut: bool = False, thought: bool = False, status: int | None = None, exc: str = "") -> None:
         """记一次请求(回来了的)。estimated=True: 没拿到用量(客户端超时), 按发出去的输入估算 + 输出上限计 ——
         厂商可能照样计费, 预算按最坏情况扣, 加权上限才是硬上限。
-        cut: 写到输出上限被截断了; thought: 回应里有思考块。两样只在为真时进这一行(只有布尔, 没有文字)。"""
+        cut: 写到输出上限被截断了; thought: 回应里有思考块。两样只在为真时进这一行(只有布尔, 没有文字)。
+        status / exc: 失败时厂商回的 HTTP 状态码和异常类型名(比如 429、RateLimitError), 有才进这一行 ——
+        只有数字和类名, 报错正文照旧不进。"""
         row, cost = self._row(stage, model, input_tokens, output_tokens, ms, ok, cls, estimated)
         if cut:
             row["cut"] = True
         if thought:
             row["thought"] = True
+        if isinstance(status, int) and not isinstance(status, bool):
+            row["status"] = status
+        if exc and isinstance(exc, str) and exc.isidentifier():
+            row["exc"] = exc[:60]
         with self._lock:
             self._inflight = None
             self.calls += 1
@@ -296,17 +303,21 @@ class _Caller:
                 billed = e.cls == "timeout"
                 self.ledger.record(stage=stage, model=model, input_tokens=est_in if billed else 0,
                                    output_tokens=max_tokens if billed else 0,
-                                   ms=int((time.monotonic() - t0) * 1000), ok=False, cls=e.cls, estimated=billed)
+                                   ms=int((time.monotonic() - t0) * 1000), ok=False, cls=e.cls, estimated=billed,
+                                   status=e.status, exc=e.exc_type)
                 if self.ledger.over():
                     raise BudgetExceeded() from None
-                if e.cls == "content_filter" and not swapped and alt and alt != model:
-                    model, swapped = alt, True
-                    self.swaps += 1
-                    continue
                 if e.transient and transient < TRANSIENT_ATTEMPTS - 1:
                     transient += 1
                     self.transient_retries += 1
                     self.sleep(min(RETRY_INITIAL_WAIT * 2 ** (transient - 1), RETRY_MAX_WAIT))
+                    continue
+                # 这一家不通(内容过滤、欠费 / 停号、钥匙、没配、请求被拒, 或瞬时错误重试用完): 换这一步的另一家一次,
+                # 那一家照样有自己的瞬时重试。12-14 HATHERINE 两版都是中书的 Kimi 每次不到一秒就被拒、三次用完就整版失败,
+                # 备用的 DeepSeek 一次没试过。
+                if not swapped and alt and alt != model:
+                    model, swapped, transient = alt, True, 0
+                    self.swaps += 1
                     continue
                 raise StageFailed(e.cls) from None
             cut = str(r.get("stop_reason") or "") == "max_tokens"

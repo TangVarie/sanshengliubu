@@ -9,7 +9,8 @@ deskcore 自己始终不调 LLM, 它只存行、读卡、渲染。
   settings.py  环境变量开关与各岗位模型(默认关: CONTEXT_JOBS 不为 1 时线程不起)
   checks.py    确定性闸门 D1/D2 用到的纯函数(引文核对、数字、他牌、注入、schema)
   desk_contract/  写作台 deskcore/context.py 的原样副本(validate / render 的契约, 落 ready 前的最后一道闸)
-  llm.py       各岗位的模型调用口(复用 get_client_for_model / kimi_client._extract_json; SDK 重试关掉,
+  llm.py       各岗位的模型调用口(配了中转就只走中转端口, 否则复用 get_client_for_model; JSON 用
+               kimi_client._extract_json; SDK 重试关掉,
                重试由 stages 做、逐次记账), 只认 JSON, 从不修补截断
   stages.py    S0 → 太子 → D1 → 中书 → D2 → 门下 → (中书修订 → D2)
   store.py     autowriter.project_context 的认领 / 心跳 / 回收 / 写回(CAS)
