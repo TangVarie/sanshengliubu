@@ -12,16 +12,20 @@
 | 步 | 谁 | 做什么 |
 |---|---|---|
 | S0 | 代码 | 按库里原样的 materials 和 offset 切段, 再逐段去控制字符(含零宽、方向覆盖)、每段围栏成 `[USER_INPUT S#]`; 不足 300 字不调模型, 出「资料没写的」清单 + 品类 + 基线红线 |
-| 太子 | 廉价异厂家档(`CHEAP_MODEL`, 开思考, 输出上限 32000) | 分拣事实 / 说法 / 策略 / 客户禁区 / 人群 / 调性 / 矛盾 / 缺口, 每条带资料原话; 事实最多 12 条(写作台只认 F1–F12) |
+| 太子 | 思考档(走中转: `RELAY_THINK_MODEL`; 没配中转: 廉价异厂家档 `CHEAP_MODEL`), 开思考, 输出上限 32000 | 分拣事实 / 说法 / 策略 / 客户禁区 / 人群 / 调性 / 矛盾 / 缺口, 每条带资料原话; 事实最多 12 条(写作台只认 F1–F12) |
 | D1 | 代码 | 见下「D1」 |
-| 中书 | 主力 Kimi 档(`PRIMARY_MODEL`, 不思考, 上限 12000) | 只用核过的条目写卡, 兼礼部(调性)、户部(用词)、刑部(红线 + 换成)、吏部(人群)、兵部(只留「不点名贬低」) |
+| 中书 | 写作档(走中转: `RELAY_WRITE_MODEL`; 没配中转: 主力 Kimi 档 `PRIMARY_MODEL`), 不思考, 上限 12000 | 只用核过的条目写卡, 兼礼部(调性)、户部(用词)、刑部(红线 + 换成)、吏部(人群)、兵部(只留「不点名贬低」) |
 | D2 | 代码 | 见下「D2」 |
-| 门下 | 长上下文判断档(`LONGCTX_JUDGE_MODEL`, 异厂家, 开思考, 输出上限 32000) | approve / revise(≤8 条, hard / soft); 有 hard 就修订, 只有 soft 按 approve |
-| 修订 | 主力 Kimi 档(不思考, 上限 12000) | 只一次; 再过 D2; 门下点名的那一项还在的(按内容认)从卡上拿掉, 记进 `review.unresolved` |
+| 门下 | 思考档(走中转: `RELAY_THINK_MODEL`, 和中书不是同一个模型; 没配中转: 长上下文判断档 `LONGCTX_JUDGE_MODEL`), 开思考, 输出上限 32000 | approve / revise(≤8 条, hard / soft); 有 hard 就修订, 只有 soft 按 approve |
+| 修订 | 写作档(同中书), 不思考, 上限 12000 | 只一次; 再过 D2; 门下点名的那一项还在的(按内容认)从卡上拿掉, 记进 `review.unresolved` |
 
 平常 3 次调用, 最多 4 次。补调只有三种, 每一次都单独记进 `run.stages`(一请求一行):
-JSON 坏了 / 门下判词读不懂 → 重调一次(从不修补); 内容过滤 → 换另一家一次;
-瞬时错误(超时 / 5xx / 限流)→ 同一家最多再试两次(2 秒、4 秒退避, 停机时立刻停)。
+JSON 坏了 / 门下判词读不懂 → 重调一次(从不修补);
+瞬时错误(超时 / 5xx / 限流)→ 同一家最多再试两次(2 秒、4 秒退避, 停机时立刻停);
+这一家不通(内容过滤、欠费 / 停号、钥匙、没配、请求被拒, 或瞬时重试用完)→ 换这一步的另一家一次(`stage_models` 每步第二个),
+那一家照样有瞬时重试(12-14: HATHERINE 两版都是中书的 Kimi 每次不到一秒被拒, 三次用完就整版失败, 备用的 DeepSeek 一次没试)。
+走中转时「一家」就是一个模型: 每一步的另一个就是另一档(思考档 ↔ 写作档)。
+失败的那一行带厂商回的 `status`(HTTP 状态码)和 `exc`(异常类名), 只有数字和类名, 报错正文不进。
 anthropic SDK 自己的重试关掉(`max_retries=0`): 一次调用就是一个 HTTP 请求, 没有账本看不见的请求。
 
 思考(12-13 owner 定): 太子、门下这两步开着思考, **按岗位不按厂家**(模型以后可能换; 内容过滤换家也照样思考)——
@@ -30,6 +34,22 @@ anthropic SDK 自己的重试关掉(`max_retries=0`): 一次调用就是一个 H
 `thinking={"type":"disabled"}`, 上限 12000(卡最多约 8000 字, 留一倍)。上限只是天花板, 用多少算多少。
 思考块的内容从不取出、不进日志、不进 `run`; `run.stages` 那一行只带一个 `thought: true`。
 换成「不发字段就不思考、要显式开」的厂家时, `llm.py` 里要补一句。
+
+### 中转端口(12-14 起)
+
+owner 12-14 定: 全部改用 owner 给的中转端口, 不再调 Kimi、DeepSeek, 从端口上挑两个快、稳的模型。worker 配了
+`CONTEXT_LLM_BASE_URL` 和 `CONTEXT_LLM_API_KEY` **两个**, 四步就只走中转(Claude 格式 `/v1/messages`, 同一个 anthropic SDK,
+换地址和钥匙; SDK 重试一样关掉), 两个模型:
+
+- 思考档 `RELAY_THINK_MODEL`(太子、门下): 发不发 `thinking` 字段都会思考, 所以放在本来开思考的两步;
+- 写作档 `RELAY_WRITE_MODEL`(中书、修订): 认 `thinking={"type":"disabled"}`。
+
+每一步不通(被拒、模型下线、额度用完、瞬时重试用完)换另一档一次。12-14 在端口上按真实大小的资料(约 3.3 万字)试过:
+两个都一次给出合法 JSON, 一份 40～70 秒, 连发四次没有失败; 同一把钥匙同时最多 5 个请求(背景卡一次只发一个)。
+要换模型: 改 worker 的 `CONTEXT_MODEL_THINK` / `CONTEXT_MODEL_WRITE` 重部署就行(端口上有哪些模型: 带钥匙 GET `/v1/models`)。
+只配了其中一个变量 = 当没配, 退回原来的路由, 启动日志 `route=vendors` 并提醒一句。钥匙只放 Railway 服务变量,
+不进 `Settings`、不进日志; 地址也不进日志。用量把读缓存、写缓存的 token 也按原价算进输入(中转背后有的上游每次带几千
+token 的固定前缀), 偏保守。
 
 ### D1(太子之后)
 
@@ -132,13 +152,18 @@ worker 收到 SIGTERM: 主循环不再认领; 背景卡线程手上有行时, �
 | `CONTEXT_MAX_ATTEMPTS` | 2 | 每行最多认领几次。停机打断(`stopping`)和认领被收回后行又回到 pending 的那几次退还, 记在 `run.refunded`; 连退还在内最多 `CONTEXT_MAX_ATTEMPTS + 2` 次 |
 | `CONTEXT_DEBOUNCE_SECONDS` | 90 | pending 行静置多久才认领(和写作台的 `claimable_at` 取晚的那个) |
 | `CONTEXT_CALL_TIMEOUT_SECONDS` | 900 | 单次请求超时(墙钟上限再 +60)。太子、门下开着思考, 一次请求可能要好几分钟 |
-| `CONTEXT_KIMI_THINKING` | `disabled` | 名字是历史原因: `disabled` = 中书、修订对 Kimi 和 DeepSeek 都发 `thinking={"type":"disabled"}`; `omit` = 哪儿都不发, 各家按默认(中书、修订也会思考, 别用); 某一家端点不认 `disabled` 时进程内只对那一家退回 `omit`。太子、门下两种取值都不发。启动日志 `thinking=` 显示当前值, `think=` 是开思考的岗位, `max_tokens=` 是各岗位上限 |
+| `CONTEXT_LLM_BASE_URL` | 不配 | 中转端口地址(写不写结尾的 `/v1` 都行)。和下一个**都配了**才走中转, 见上「中转端口」 |
+| `CONTEXT_LLM_API_KEY` | 不配 | 中转端口的钥匙。只放这里 |
+| `CONTEXT_MODEL_THINK` | `RELAY_THINK_MODEL` | 走中转时的思考档(太子、门下); 不像模型名的值不认, 用默认的 |
+| `CONTEXT_MODEL_WRITE` | `RELAY_WRITE_MODEL` | 走中转时的写作档(中书、修订); 同上 |
+| `CONTEXT_KIMI_THINKING` | `disabled` | 名字是历史原因: `disabled` = 中书、修订对 Kimi 和 DeepSeek 都发 `thinking={"type":"disabled"}`; `omit` = 哪儿都不发, 各家按默认(中书、修订也会思考, 别用); 某一家端点不认 `disabled` 时进程内只对那一家退回 `omit`。太子、门下两种取值都不发。启动日志 `thinking=` 显示当前值, `think=` 是开思考的岗位, `max_tokens=` 是各岗位上限, `route=` 是走中转(`relay`)还是原来的路由(`vendors`), `models=` 是每一步的「主/备」。走中转时一样管用(某个模型不认这个字段, 只对那个模型退回) |
 
 实价表(`context_card/settings.py` 的 `PRICE_PER_M`, 美元 / 百万 token, 输入没命中缓存 / 输出; 12-13 按两家官网核过):
 Kimi 主力档 0.95 / 4.00; DeepSeek Flash 0.30 / 1.20; DeepSeek V4 Pro 1.32 / 3.96。DeepSeek 分高峰 / 低谷(低谷是一半),
 一律按高峰价算, 偏保守。`run.stages[].cost_usd` 和加权 token 都按这个价。这张表没有的模型去主流水线的价目表
 (`pipeline/config.py`, 有 kimi-k3 等)查; 两边都没有按两张表里最贵的价算(宁可多算)。主流水线那张表 DeepSeek 两档
-还是 8 月的旧价, 所以这三个先查背景卡这张。换模型: 改 `settings.py` 的 `stage_models`; 新模型两张表都没价时测试会拦。
+还是 8 月的旧价, 所以这三个先查背景卡这张。中转的两个模型按中转站自己的价目表折算(输入 = 2 × 模型倍率 × 分组倍率,
+取这个模型能走的分组里最贵的; 输出 = 输入 × 补全倍率), 单位是中转站的「美元额度」, 实付一般更低, 偏保守。换模型: 改 `settings.py` 的 `stage_models`; 新模型两张表都没价时测试会拦。
 
 ## 数据边界
 

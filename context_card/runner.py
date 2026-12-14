@@ -27,6 +27,7 @@ worker 等它(有上限)再退出。
 from __future__ import annotations
 
 import logging
+import os
 import re
 import threading
 import time
@@ -154,13 +155,19 @@ class ContextRunner:
         self.table_ok = state.get("table") == "ok"
         logger.info(
             "[context] 背景卡线程启动 · key_role=%s · table=%s · rows=%s · optional=%s · tv_read=%s"
-            " · cap=%s/月 · max_weighted=%s · stale=%smin · attempts<=%s · thinking=%s · think=%s · max_tokens=%s",
+            " · cap=%s/月 · max_weighted=%s · stale=%smin · attempts<=%s · thinking=%s · think=%s · max_tokens=%s"
+            " · route=%s · models=%s",
             state.get("key_role"), state.get("table"), state.get("rows"),
             ",".join(state.get("optional_cols") or []) or "-", state.get("tv_read"),
             self.settings.monthly_job_cap, self.settings.max_weighted_tokens,
             self.settings.stale_minutes, self.settings.max_attempts, self.settings.kimi_thinking,
             ",".join(THINKING_STAGES), ",".join(f"{k}:{v}" for k, v in self.settings.stage_max_tokens.items()),
+            self.settings.route,
+            ",".join(f"{k}:{a}/{b}" for k, (a, b) in self.settings.stage_models.items()),
         )
+        if self.settings.relay_incomplete:
+            logger.warning("[context] 中转只配了 CONTEXT_LLM_BASE_URL / CONTEXT_LLM_API_KEY 其中一个, 当没配, "
+                           "走原来的路由(route=vendors)")
         if state.get("key_role") not in ("service_role", "secret"):
             logger.warning("[context] SUPABASE_KEY 不是 service_role(%s): autowriter 表开着 RLS 且无 policy, "
                            "认领会读不到行", state.get("key_role"))
@@ -483,8 +490,11 @@ def start_context_thread(
         client = llm
         if client is None:
             from context_card.llm import VendorLLM
+            # 走中转时钥匙直接从环境变量交给客户端(不经 Settings, 不进日志)。
+            relay_key = os.environ.get("CONTEXT_LLM_API_KEY", "") if settings.route == "relay" else ""
             client = VendorLLM(timeout_seconds=settings.call_timeout_seconds,
-                               kimi_thinking=settings.kimi_thinking)
+                               kimi_thinking=settings.kimi_thinking,
+                               relay_base_url=settings.relay_base_url, relay_api_key=relay_key)
         runner = ContextRunner(store, client, settings, stop_event=stop_event, idle=idle)
         try:
             runner.startup_probe()

@@ -24,8 +24,24 @@
                                某一家的端点不认这个字段时, 只对那一家自动退回 omit。
                                开思考的岗位(THINKING_STAGES: 太子、门下)不管落在哪家, 两种取值都不发 ——
                                Kimi、DeepSeek 不发就是默认的思考。
+  CONTEXT_LLM_BASE_URL         中转端口的地址(写不写结尾的 /v1 都行)。和下一个变量**两个都配了**, 四个岗位全部走这个
+  CONTEXT_LLM_API_KEY          端口(Claude 格式的 /v1/messages), 只用下面两个模型, 不再调 Kimi、DeepSeek。缺一个就当没配,
+                               退回原来的路由(D-153: 新变量都可选); 启动日志 route= 写的是走哪条。钥匙只放 Railway 的服务变量,
+                               不进日志、不进 Settings。
+  CONTEXT_MODEL_THINK          走中转时「思考档」的模型名, 默认 RELAY_THINK_MODEL(太子、门下用; 中书、修订不通时换它)。
+  CONTEXT_MODEL_WRITE          走中转时「写作档」的模型名, 默认 RELAY_WRITE_MODEL(中书、修订用; 太子、门下不通时换它)。
+                               两个都只在走中转时生效。换模型改这两个变量就行, 不用发版; 新模型的价不在 PRICE_PER_M
+                               里时按最贵的算(预算照样管得住)。
 
-模型按岗位钉死在这里(复用 pipeline.config 的档位常量, 不手写模型名)。思考按岗位, 不按厂家:
+走中转(12-14 owner: 全部改用中转端口, 不再调 Kimi、DeepSeek; 挑两个快、稳的模型)时, 两个模型按岗位分:
+  太子  思考档(分拣, JSON, 开思考)      不通时换写作档
+  中书  写作档(不思考)                  不通时换思考档
+  门下  思考档(和中书不是同一个模型, 开思考)   不通时换写作档
+  修订  写作档(不思考)                  不通时换思考档
+思考档的那个模型发不发 thinking 字段都会思考, 所以放在本来就开思考的两步; 写作档认 thinking={"type":"disabled"}。
+12-14 在中转上按真实大小的资料(约 3.3 万字)试过: 两个都一次给出合法 JSON, 一份 40～70 秒; 连发四次没有失败。
+
+没配中转时(退回原来的路由), 模型按岗位钉死在这里(复用 pipeline.config 的档位常量, 不手写模型名)。思考按岗位, 不按厂家:
   太子  廉价异厂家档(分拣, JSON, 开思考)          内容过滤时换主力 Kimi 档(换过去也思考)
   中书  主力 Kimi 档(不思考)                       内容过滤时换长上下文判断档(换过去也不思考)
   门下  长上下文判断档(异厂家审议, 开思考)        内容过滤时换主力 Kimi 档(换过去也思考)
@@ -50,11 +66,18 @@ THINKING_STAGES = ("taizi", "menxia")
 # DeepSeek 分高峰 / 低谷(低谷价是一半; 工作日 UTC 01–04 点、06–10 点是高峰), 这里一律按高峰价算, 偏保守。
 # deepseek-v4-flash 这个名字 DeepSeek 现在交给 V4.1 Flash 接, 按 Flash 价计。
 # 主流水线的价目表(pipeline/config.py)里 DeepSeek 两档还是 8 月的旧价, 所以这三个先查这里。
+# 中转的两个模型按中转站自己的价目表折算: 输入 = 2 × 模型倍率 × 分组倍率(取这个模型能走的分组里最贵的那个),
+# 输出 = 输入 × 补全倍率; 单位是中转站的「美元额度」(按它的充值价买, 实付一般更低), 偏保守。12-14 核过。
 PRICE_PER_M: dict[str, tuple[float, float]] = {
     "kimi-k2.6": (0.95, 4.00),
     "deepseek-v4-flash": (0.30, 1.20),
     "deepseek-v4-pro": (1.32, 3.96),
+    "glm-5.4": (1.60, 5.60),
+    "gpt-6.2-sol": (0.60, 3.00),
 }
+# 走中转时的两个模型(可用 CONTEXT_MODEL_THINK / CONTEXT_MODEL_WRITE 换)。
+RELAY_THINK_MODEL = "glm-5.4"
+RELAY_WRITE_MODEL = "gpt-6.2-sol"
 # 加权 token 的单位: 一个 Kimi 主力档输入 token 的钱(美元 / 百万 token)。
 WEIGHT_UNIT_PER_M = 0.95
 
@@ -97,6 +120,24 @@ def weighted_tokens(model: str, input_tokens: float, output_tokens: float) -> in
     return int(round(float(input_tokens) * w_in + float(output_tokens) * w_out))
 
 
+def relay_stage_models(think: str, write: str) -> dict[str, tuple[str, str]]:
+    """走中转时: 岗位 → (主模型, 不通时换的另一个)。"""
+    return {
+        "taizi": (think, write),
+        "zhongshu": (write, think),
+        "menxia": (think, write),
+        "revise": (write, think),
+    }
+
+
+def _model_name(name: str, default: str) -> str:
+    """模型名只认字母、数字和 . _ : / -, 最长 64; 不像模型名的(写错、带空格)用默认的。"""
+    v = (os.environ.get(name) or "").strip()
+    if v and len(v) <= 64 and all(c.isalnum() or c in "._:/-" for c in v):
+        return v
+    return default
+
+
 def _env_int(name: str, default: int, *, minimum: int = 0) -> int:
     try:
         return max(minimum, int(str(os.environ.get(name, default)).strip()))
@@ -122,7 +163,13 @@ class Settings:
     debounce_seconds: int = 90
     call_timeout_seconds: float = 900.0
     kimi_thinking: str = "disabled"
-    # 岗位 → (主模型, 内容过滤时换的另一家)
+    # relay = 四个岗位都走中转端口(CONTEXT_LLM_BASE_URL + CONTEXT_LLM_API_KEY 都配了); vendors = 原来的路由。
+    route: str = "vendors"
+    # 中转端口的地址(不是秘密, 但也不进日志); 钥匙不放这里, runner 起客户端时直接从环境变量读。
+    relay_base_url: str = field(default="", repr=False)
+    # 只配了两个中转变量中的一个(当没配, 走原来的路由; 启动日志里提醒一句)。
+    relay_incomplete: bool = False
+    # 岗位 → (主模型, 不通时换的另一个)
     stage_models: dict = field(default_factory=lambda: {
         "taizi": (CHEAP_MODEL, PRIMARY_MODEL),
         "zhongshu": (PRIMARY_MODEL, LONGCTX_JUDGE_MODEL),
@@ -144,7 +191,18 @@ def load() -> Settings:
     thinking = (os.environ.get("CONTEXT_KIMI_THINKING") or "disabled").strip().lower()
     if thinking not in ("disabled", "omit"):
         thinking = "disabled"
+    base = (os.environ.get("CONTEXT_LLM_BASE_URL") or "").strip()
+    has_key = bool((os.environ.get("CONTEXT_LLM_API_KEY") or "").strip())
+    relay = bool(base) and has_key
+    extra: dict = {}
+    if relay:
+        extra["stage_models"] = relay_stage_models(_model_name("CONTEXT_MODEL_THINK", RELAY_THINK_MODEL),
+                                                   _model_name("CONTEXT_MODEL_WRITE", RELAY_WRITE_MODEL))
     return Settings(
+        route="relay" if relay else "vendors",
+        relay_base_url=base if relay else "",
+        relay_incomplete=bool(base) != has_key,
+        **extra,
         jobs_enabled=(os.environ.get("CONTEXT_JOBS") or "").strip() == "1",
         monthly_job_cap=_env_int("CONTEXT_MONTHLY_JOB_CAP", 100),
         max_weighted_tokens=_env_int("CONTEXT_MAX_WEIGHTED_TOKENS", 730_000, minimum=1),

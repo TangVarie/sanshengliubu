@@ -5,6 +5,7 @@
 ## 线上跑着什么
 
 - Railway 一个 worker 服务：老工具的主循环（空转）+ 背景卡线程（`CONTEXT_JOBS=1` 才起）。**合到 main 就自动部署**。
+- 背景卡用的模型全部走 owner 给的中转端口（12-14 起，worker 变量 `CONTEXT_LLM_BASE_URL` + `CONTEXT_LLM_API_KEY`，两个都配了才走）：两个模型，思考档管太子、门下，写作档管中书、修订，一步不通换另一档一次（`context_card/settings.py`，可用 `CONTEXT_MODEL_THINK` / `CONTEXT_MODEL_WRITE` 换，见 `docs/context-card.md`「中转端口」）。不再调 Kimi、DeepSeek。
 - 背景卡的数据只在 Supabase `autowriter.project_context`（一版资料一行，卡写回同一行）；背景卡线程另外只读 `truth_vault`，不碰老工具的 `public.*` 表。
 - truth-vault 夜跑每晚还往老工具的参考表推爆帖（TV 通道 1）；12-14 以后在 TV 那边停掉「推」这一步（D-217 第 3 条），这个仓不用改。
 
@@ -12,7 +13,7 @@
 
 - 运营面板每个项目「背景卡」那一句就是状态；没整理成时那句话是按这里写回的 `error_class` 翻成人话的（linkcheck `xhsearch/ops_view.py` 的 `FAIL_WHY`）。
 - 只读查最近几版：`begin read only; select status, error_class, version, created_at from autowriter.project_context order by created_at desc limit 10; rollback;`
-- worker 启动日志有一行写着月上限、单版上限、哪几步开思考、各步输出上限（`cap=… · max_weighted=… · thinking=… · think=… · max_tokens=…`），改了变量重部署后看这一行对不对。
+- worker 启动日志有一行写着月上限、单版上限、哪几步开思考、各步输出上限（`cap=… · max_weighted=… · thinking=… · think=… · max_tokens=… · route=… · models=…`），改了变量重部署后看这一行对不对：`route=relay` 才是走中转。
 
 ## 碰到了怎么办
 
@@ -21,7 +22,8 @@
 | 运营面板说「从 时:分 起还在整理，比平时久」 | 月上限到了（`CONTEXT_MONTHLY_JOB_CAP`，默认 100），或者线程没起 / 卡住 | 看 worker 日志有没有在认领；月上限到了等下个月（北京时间）或调高变量重部署 |
 | `truncated` | 模型写到这一步的输出上限 | 调高 `context_card/settings.py` 里那一步的输出上限（见 `docs/context-card.md`「流程」表和下面「思考」那段），部署后让运营在那份文件那一行点「重新交给写作台」（不用重新上传） |
 | `budget` | 一版资料合起来超过单版上限（`CONTEXT_MAX_WEIGHTED_TOKENS`，默认约 ¥5） | 调高变量重部署（单版、每月上限放宽要 owner 点头，D-193 / 12-13 owner「别设太紧」），再让运营在那一行点「重新交给写作台」 |
-| `balance` / `auth` / `not_configured` | 模型账户余额、钥匙或没配 | 查 worker 的钥匙变量和账户余额；修好后让运营在文件那一行点「重新交给写作台」 |
+| `balance` / `auth` / `not_configured` | 中转额度用完、钥匙过期 / 填错，或没配 | 在中转站后台看额度和钥匙；换钥匙就改 worker 的 `CONTEXT_LLM_API_KEY` 重部署；修好后让运营在文件那一行点「重新交给写作台」 |
+| `vendor_error` / `bad_request` 连着出 | 两档模型都不通（中转站上那个模型下线或一直报错） | 带钥匙 GET 中转 `/v1/models` 看还有哪些模型，把 `CONTEXT_MODEL_THINK` / `CONTEXT_MODEL_WRITE` 换成别的重部署；失败那一行 `run.stages` 里有 `status`（HTTP 状态码） |
 | 要马上停 | — | `CONTEXT_MONTHLY_JOB_CAP=0`（急停，行留在 pending，改回来接着整理） |
 
 **没整理成的那一版不会自己重来**：`truncated`、`budget`、账户问题这些都直接记 `failed`，worker 只认领 `pending`。修好以后要运营在运营面板那份文件那一行点「重新交给写作台」：写作台看到最新一版是 failed，会把同一份资料开成新的一版（算 1 次额度）；最新一版还在整理或已经整理好时，再点只回「之前传过，没有重复整理」。月上限到了的不一样：那些行还是 `pending`，调高上限或到下个月会接着整理，不用点。
