@@ -663,8 +663,8 @@ for ni_log in needs_input_logs:
             except Exception as e:
                 st.error(
                     f"提交失败：{e}\n\n"
-                    "如果是权限错误，请在 Supabase SQL Editor 中执行：\n"
-                    "`ALTER TABLE stage_logs DISABLE ROW LEVEL SECURITY;`"
+                    "如果是权限错误，多半是 SUPABASE_KEY 不是 service_role"
+                    "（这几张表开着 RLS、没有 policy），换成 service_role key。不要去关 RLS。"
                 )
 
     st.divider()
