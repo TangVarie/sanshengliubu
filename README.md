@@ -1,6 +1,6 @@
 # 🏛️ 三省六部 · Prompt Engineering System
 
-> **2026-12-13 起先看 [`HANDOFF.md`](HANDOFF.md)**：这个仓现在在用的只有 worker 里的「项目背景卡」线程；下面写的老提示词工具 10-26 以后停用。
+> **2026-12-13 起先看 [`HANDOFF.md`](HANDOFF.md)**：这个仓现在在用的只有 worker 里的「项目背景卡」线程；下面写的老提示词工具 10-26 以后停用。整个扶摇ROC 系统（五个仓）的 1.0 版本说明在 truth-vault 的 [docs/roc-1.0-release.md](https://github.com/TangVarie/truth-vault/blob/main/docs/roc-1.0-release.md)。
 
 > ⚠️ **RLS 与单租户**(现状, 12-17 更新; 原来 2026-05-22 audit R-019 写的是「显式 DISABLE」, 已过时)
 >
