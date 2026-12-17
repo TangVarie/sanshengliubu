@@ -35,7 +35,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from context_card import checks
-from context_card.settings import THINKING_STAGES, Settings, load
+from context_card.settings import THINKING_STAGES, Settings, is_priced, load
 from context_card.stages import BuildResult, JobInput, Ledger, build_card, prior_spend, restart_affordable
 from context_card.store import ContextStore, month_start_iso, parse_ts
 
@@ -168,6 +168,11 @@ class ContextRunner:
         if self.settings.relay_incomplete:
             logger.warning("[context] 中转只配了 CONTEXT_LLM_BASE_URL / CONTEXT_LLM_API_KEY 其中一个, 当没配, "
                            "走原来的路由(route=vendors)")
+        # 换了模型(CONTEXT_MODEL_THINK / CONTEXT_MODEL_WRITE)、价目表里没有它: 按最贵的价算, 一版资料多半以 budget 停下。
+        for m in dict.fromkeys(m for pair in self.settings.stage_models.values() for m in pair):
+            if not is_priced(m):
+                logger.warning("[context] 模型 %s 不在价目表里(PRICE_PER_M / 主流水线价目表), 按最贵的价算, "
+                               "一版资料多半以 budget 停下; 先在 context_card/settings.py 的 PRICE_PER_M 加价再发版", m)
         if state.get("key_role") not in ("service_role", "secret"):
             logger.warning("[context] SUPABASE_KEY 不是 service_role(%s): autowriter 表开着 RLS 且无 policy, "
                            "认领会读不到行", state.get("key_role"))

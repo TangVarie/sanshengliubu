@@ -2280,6 +2280,29 @@ def test_relay_models_can_be_swapped_by_variable_and_bad_names_are_ignored(monke
     assert load().stage_models == Settings().stage_models
 
 
+def test_relay_model_swapped_to_an_unpriced_name_is_warned_at_startup(monkeypatch, caplog):
+    """按交接页换模型、换上去的不在价目表里: 按最贵的价算, 一版资料多半以 budget 停下 —— 启动日志要说清楚,
+    叫人先在 PRICE_PER_M 加价再发版。计价口径不变。"""
+    from context_card.settings import RELAY_THINK_MODEL, RELAY_WRITE_MODEL, is_priced
+
+    _clear_relay(monkeypatch)
+    monkeypatch.setenv("CONTEXT_LLM_BASE_URL", "https://relay.example.test")
+    monkeypatch.setenv("CONTEXT_LLM_API_KEY", RELAY_KEY)
+    with caplog.at_level(logging.WARNING, logger="context_card"):
+        make_runner(make_env(), FakeLLM(script()), load())
+    assert "不在价目表里" not in caplog.text                       # 默认的两个模型、原来的路由都有价
+    assert all(is_priced(m) for m in (RELAY_THINK_MODEL, RELAY_WRITE_MODEL, "kimi-k3"))
+    monkeypatch.setenv("CONTEXT_MODEL_THINK", "model-unpriced-x")
+    st = load()
+    assert st.stage_models["taizi"] == ("model-unpriced-x", RELAY_WRITE_MODEL) and not is_priced("model-unpriced-x")
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="context_card"):
+        make_runner(make_env(), FakeLLM(script()), st)
+    warned = [r.getMessage() for r in caplog.records if "不在价目表里" in r.getMessage()]
+    assert len(warned) == 1 and "model-unpriced-x" in warned[0] and "PRICE_PER_M" in warned[0]
+    assert RELAY_KEY not in caplog.text and "relay.example.test" not in caplog.text
+
+
 def test_relay_models_are_priced():
     from context_card.settings import RELAY_THINK_MODEL, RELAY_WRITE_MODEL, price_per_m
 

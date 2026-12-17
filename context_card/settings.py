@@ -30,8 +30,10 @@
                                不进日志、不进 Settings。
   CONTEXT_MODEL_THINK          走中转时「思考档」的模型名, 默认 RELAY_THINK_MODEL(太子、门下用; 中书、修订不通时换它)。
   CONTEXT_MODEL_WRITE          走中转时「写作档」的模型名, 默认 RELAY_WRITE_MODEL(中书、修订用; 太子、门下不通时换它)。
-                               两个都只在走中转时生效。换模型改这两个变量就行, 不用发版; 新模型的价不在 PRICE_PER_M
-                               里时按最贵的算(预算照样管得住)。
+                               两个都只在走中转时生效。换成价目表里**有**的模型, 改这两个变量重部署就行。换成没有的,
+                               先在 PRICE_PER_M 加一行(按中转站价目表折算, 见下)再发版, 只改变量不够: 没价的按两张表里
+                               最贵的价(现在是主流水线表里的 Claude 档)算, 预算照样管得住, 但一版资料多半以 budget 停下;
+                               启动日志对没价的模型警告一句。
 
 走中转(12-14 owner: 全部改用中转端口, 不再调 Kimi、DeepSeek; 挑两个快、稳的模型)时, 两个模型按岗位分:
   太子  思考档(分拣, JSON, 开思考)      不通时换写作档
@@ -88,6 +90,16 @@ def _pipeline_prices() -> tuple[dict, dict]:
         return dict(COST_PER_1M_INPUT), dict(COST_PER_1M_OUTPUT)
     except Exception:  # noqa: BLE001 — 读不到就只用上面这张
         return {}, {}
+
+
+def is_priced(model: str) -> bool:
+    """这个模型有没有自己的价: PRICE_PER_M 里有, 或者主流水线价目表里输入、输出都 >0。
+    没有的按两张表里最贵的价算(见 price_per_m), 预算管得住, 但一版资料多半以 budget 停下 —— 启动日志警告一句。"""
+    m = str(model)
+    if m in PRICE_PER_M:
+        return True
+    p_in, p_out = _pipeline_prices()
+    return p_in.get(m, 0) > 0 and p_out.get(m, 0) > 0
 
 
 def price_per_m(model: str) -> tuple[float, float]:
