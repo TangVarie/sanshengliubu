@@ -15,6 +15,7 @@ import textwrap
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -149,3 +150,104 @@ def test_process_exits_promptly_while_a_request_thread_is_still_blocked():
         proc.wait()
         proc.stdout.close()
         proc.stderr.close()
+
+
+# ── worker 启动自检: 只有缺列才退出, 网络抖动不挡背景卡线程 ──────────────────
+class _SchemaDB:
+    """worker 只用 db.client.table(...); 这里把假 Supabase 或一个按脚本抛错的假客户端包成那个样子。"""
+
+    def __init__(self, client):
+        self.client = client
+
+
+class _FlakyClient:
+    """前 fail 次 execute() 抛 exc, 之后正常返回空结果。"""
+
+    def __init__(self, exc, fail):
+        self.exc, self.fail, self.calls = exc, fail, 0
+
+    def table(self, name):
+        assert name == "pipeline_runs"
+        return self
+
+    def select(self, cols):
+        assert cols == "queued_action"
+        return self
+
+    def limit(self, n):
+        return self
+
+    def execute(self):
+        self.calls += 1
+        if self.calls <= self.fail:
+            raise self.exc
+        return SimpleNamespace(data=[])
+
+
+class _RecordingStop:
+    """代替 worker._STOP: 记下每次等了几秒, 不真睡。"""
+
+    def __init__(self, stop_after=None):
+        self.waits: list[float] = []
+        self.stop_after = stop_after
+
+    def wait(self, seconds):
+        self.waits.append(seconds)
+        return self.stop_after is not None and len(self.waits) >= self.stop_after
+
+
+def test_worker_schema_check_exits_only_when_the_column_is_missing(monkeypatch):
+    import worker.__main__ as wm
+    from ctx_fakes import FakeDB
+    from postgrest.exceptions import APIError
+
+    stop = _RecordingStop()
+    monkeypatch.setattr(wm, "_STOP", stop)
+    db = FakeDB()
+    db.missing_cols = {"queued_action"}
+    with pytest.raises(SystemExit) as ei:
+        wm._assert_schema_ready(_SchemaDB(db.client("public")))
+    assert "007_worker_queue.sql" in str(ei.value.code)
+    # PostgREST 真实的两种缺列回应: 不重试, 直接退出
+    for err in (APIError({"code": "42703", "message": "column pipeline_runs.queued_action does not exist"}),
+                APIError({"code": "PGRST204", "message": "Could not find the column in the schema cache"})):
+        flaky = _FlakyClient(err, fail=99)
+        with pytest.raises(SystemExit):
+            wm._assert_schema_ready(_SchemaDB(flaky))
+        assert flaky.calls == 1
+    assert stop.waits == []
+    db.missing_cols = set()
+    wm._assert_schema_ready(_SchemaDB(db.client("public")))     # 列在: 正常返回
+
+
+def test_worker_schema_check_retries_then_starts_on_transient_errors(monkeypatch, caplog):
+    import logging
+
+    import worker.__main__ as wm
+
+    # 一直连不上: 按 2/5/10 秒退避重试 3 次, 然后照常启动(不退出), warning 只记异常类型名
+    stop = _RecordingStop()
+    monkeypatch.setattr(wm, "_STOP", stop)
+    flaky = _FlakyClient(RuntimeError("connection reset"), fail=99)
+    with caplog.at_level(logging.INFO, logger="worker"):
+        wm._assert_schema_ready(_SchemaDB(flaky))
+    assert flaky.calls == 4 and stop.waits == [2, 5, 10]
+    warns = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warns) == 1 and "RuntimeError" in warns[0] and "connection reset" not in warns[0]
+
+    # 抖两下又通了: 不记 warning
+    caplog.clear()
+    stop = _RecordingStop()
+    monkeypatch.setattr(wm, "_STOP", stop)
+    flaky = _FlakyClient(RuntimeError("502 bad gateway"), fail=2)
+    with caplog.at_level(logging.INFO, logger="worker"):
+        wm._assert_schema_ready(_SchemaDB(flaky))
+    assert flaky.calls == 3 and stop.waits == [2, 5]
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+    # 等的时候收到停止信号: 不再试, 也不退出
+    stop = _RecordingStop(stop_after=1)
+    monkeypatch.setattr(wm, "_STOP", stop)
+    flaky = _FlakyClient(RuntimeError("connection reset"), fail=99)
+    wm._assert_schema_ready(_SchemaDB(flaky))
+    assert flaky.calls == 1 and stop.waits == [2]
