@@ -1435,7 +1435,7 @@ def test_transient_errors_are_retried_and_every_attempt_is_charged(monkeypatch):
     assert run["weighted_tokens"] == sum(weighted_tokens(s["model"], s["in"], s["out"]) for s in run["stages"])
 
 
-def test_default_cap_keeps_a_build_under_one_yuan():
+def test_default_cap_matches_owner_ceiling():
     from context_card.settings import WEIGHT_UNIT_PER_M
 
     cap = load().max_weighted_tokens
