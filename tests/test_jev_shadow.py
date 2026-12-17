@@ -64,6 +64,21 @@ def test_configured_overrides_are_all_valid_tv_categories():
         assert js.judge_scope(pid, {"product_category": "随便写的描述"})["category"] == c
 
 
+def test_category_overrides_come_from_an_optional_env_json(monkeypatch):
+    """项目品类的手工登记从可选环境变量读(公开仓不写项目 id):不设 / 坏 JSON / 不是对象都当空,只收字符串键值。"""
+    from pipeline import config
+
+    name = "JUDGE_PROJECT_CATEGORY_OVERRIDES"
+    monkeypatch.delenv(name, raising=False)
+    assert config._env_category_overrides(name) == {}
+    for bad in ("", "   ", "{坏的", "[1, 2]", '"保健品"', "null"):
+        monkeypatch.setenv(name, bad)
+        assert config._env_category_overrides(name) == {}
+    monkeypatch.setenv(name, json.dumps({" proj-1 ": " 保健品 ", "proj-2": 3, "": "教育", "proj-3": ""},
+                                        ensure_ascii=False))
+    assert config._env_category_overrides(name) == {"proj-1": "保健品"}
+
+
 def test_judge_scope_override(monkeypatch):
     monkeypatch.setitem(js.JUDGE_PROJECT_CATEGORY_OVERRIDES, "proj-1", "其他")
     monkeypatch.setitem(js.JUDGE_PROJECT_CATEGORY_OVERRIDES, "proj-2", "不在词表里")
