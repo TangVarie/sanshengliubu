@@ -251,3 +251,39 @@ def test_worker_schema_check_retries_then_starts_on_transient_errors(monkeypatch
     flaky = _FlakyClient(RuntimeError("connection reset"), fail=99)
     wm._assert_schema_ready(_SchemaDB(flaky))
     assert flaky.calls == 1 and stop.waits == [2]
+
+
+def test_worker_main_starts_the_context_thread_without_vendor_keys(monkeypatch, caplog):
+    """背景卡走中转, 线上可以不配 MOONSHOT_API_KEY / DEEPSEEK_API_KEY。都不配时 init_api_config 会抛,
+    main 只记一条 warning(只有异常类型名), 背景卡线程照常起。"""
+    import logging
+
+    import db.supabase_client as sc_mod
+    import pipeline.agents as agents
+    import worker.__main__ as wm
+
+    for name in ("MOONSHOT_API_KEY", "DEEPSEEK_API_KEY", "VECTORENGINE_API_KEY", "GCP_PROJECT_ID",
+                 "claude_relay_presets", "ANTHROPIC_API_KEY", "ACTIVE_CLAUDE_RELAY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(agents, "_api_config", dict(agents._api_config))   # 不把这次的改动漏给别的测试
+    with pytest.raises(RuntimeError):
+        agents.init_api_config()                                            # 真的会抛: 这正是要兜住的
+
+    stop = threading.Event()
+    started: list[object] = []
+
+    def _fake_start(stop_event, **kw):
+        started.append(stop_event)
+        stop_event.set()            # 起完就停: 主循环一轮都不跑, main 直接走到停机
+        return None
+
+    monkeypatch.setattr(wm, "_STOP", stop)
+    monkeypatch.setattr(wm.signal, "signal", lambda *a, **k: None)
+    monkeypatch.setattr(sc_mod.SupabaseClient, "get_instance", classmethod(lambda cls: object()))
+    monkeypatch.setattr(wm, "_assert_schema_ready", lambda db: None)
+    monkeypatch.setattr(wm, "_start_context_jobs", _fake_start)
+    with caplog.at_level(logging.INFO, logger="worker"):
+        wm.main()
+    assert started == [stop]
+    warns = [r.getMessage() for r in caplog.records if r.name == "worker" and r.levelno == logging.WARNING]
+    assert len(warns) == 1 and "RuntimeError" in warns[0] and "MOONSHOT_API_KEY" not in warns[0]

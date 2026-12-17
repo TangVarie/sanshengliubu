@@ -15,7 +15,8 @@
                                context_card/settings.py 与 docs/context-card.md。
   另需 SUPABASE_URL / SUPABASE_KEY(service_role)。背景卡的模型走中转端口
   (CONTEXT_LLM_BASE_URL + CONTEXT_LLM_API_KEY, 12-14 起生产就是这样), 用不到
-  MOONSHOT_API_KEY / DEEPSEEK_API_KEY —— 那两个只有停用的老流水线要。
+  MOONSHOT_API_KEY / DEEPSEEK_API_KEY —— 那两个只有停用的老流水线要(都不配时
+  init_api_config 会抛, main 只记一条 warning 照常起背景卡线程)。
   现状见 HANDOFF.md 与 docs/context-card.md。
 """
 
@@ -253,7 +254,14 @@ def main() -> None:
 
     db = SupabaseClient.get_instance()
     _assert_schema_ready(db)
-    init_api_config()
+    try:
+        init_api_config()
+    except Exception as e:  # noqa: BLE001
+        # MOONSHOT_API_KEY / DEEPSEEK_API_KEY 一个都没配(也没有 Vertex、claude_relay_presets)时它会抛。
+        # 只有停用的老流水线和「没配中转」的背景卡要这些; 背景卡走中转用不到, 不能因此让 worker 起不来。
+        logger.warning(
+            "[worker] 厂商模型接入没配(%s): 老流水线跑不了, 背景卡走中转不受影响", type(e).__name__,
+        )
 
     logger.info(
         "[worker] 启动 %s · poll=%ss · concurrent=%s · zombie_scan=%ss · auto_resume=%s",

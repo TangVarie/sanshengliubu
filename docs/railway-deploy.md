@@ -44,7 +44,7 @@ stage 就少一次重跑。
 | `SUPABASE_URL` | ✅ | 同 secrets.toml |
 | `SUPABASE_KEY` | ✅ | 同 secrets.toml(service_role) |
 | `MOONSHOT_API_KEY` | | 老流水线的 Kimi 主链路。背景卡走中转(`CONTEXT_LLM_BASE_URL` + `CONTEXT_LLM_API_KEY`)时用不到 |
-| `DEEPSEEK_API_KEY` | | 老流水线的 DeepSeek 对抗/廉价档。同上 |
+| `DEEPSEEK_API_KEY` | | 老流水线的 DeepSeek 对抗/廉价档。同上; 两个都不配时 worker 照常启动, 日志记一条 warning(老流水线跑不了) |
 | `MOONSHOT_BASE_URL` | | 仅 .ai 站 key 需要覆盖 |
 | `DEEPSEEK_BASE_URL` | | 一般不用 |
 | `SOCIALDATAX_API_KEY` | | 趋势取样。**取样在 worker 里执行,worker 必配**;web 也配上设置页才显示得准。PRE 默认 required:没配 / 积分不足 / key 无效都会让 run 在取样处提前终止,处理好后点「继续执行」即可(已完成阶段复用) |
