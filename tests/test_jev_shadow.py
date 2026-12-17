@@ -56,7 +56,8 @@ def test_judge_scope_always_has_project():
 
 
 def test_configured_overrides_are_all_valid_tv_categories():
-    """judge_scope 会安静地忽略词表外的值(仍按认不出不发),所以登记时写错一个字就等于没登记。"""
+    """judge_scope 会安静地忽略词表外的值(仍按认不出不发),所以登记时写错一个字就等于没登记。
+    登记从环境变量读, CI 里是空的(只有本地带着变量跑时才真查); 部署环境里写错的靠读时的 warning。"""
     bad = {pid: c for pid, c in js.JUDGE_PROJECT_CATEGORY_OVERRIDES.items()
            if c not in js.JUDGE_TV_CATEGORIES}
     assert not bad, f"这些项目的品类不在 TV 统一词表里:{bad}"
@@ -77,6 +78,29 @@ def test_category_overrides_come_from_an_optional_env_json(monkeypatch):
     monkeypatch.setenv(name, json.dumps({" proj-1 ": " 保健品 ", "proj-2": 3, "": "教育", "proj-3": ""},
                                         ensure_ascii=False))
     assert config._env_category_overrides(name) == {"proj-1": "保健品"}
+
+
+def test_category_overrides_outside_the_vocabulary_are_warned(monkeypatch, caplog):
+    """登记的值只在部署环境里, CI 看不到; 写错一个字(词表外)judge_scope 会安静地忽略 —— 读的时候记一条 warning,
+    只记条数, 不记项目 id 和写错的值。条目照收(judge_scope 那边仍按认不出处理)。"""
+    import logging
+
+    from pipeline import config
+
+    name = "JUDGE_PROJECT_CATEGORY_OVERRIDES"
+    monkeypatch.setenv(name, json.dumps({"proj-ok": "保健品", "proj-typo-1": "保健食品", "proj-typo-2": "教育类"},
+                                        ensure_ascii=False))
+    with caplog.at_level(logging.WARNING, logger="pipeline.config"):
+        got = config._env_category_overrides(name)
+    assert got == {"proj-ok": "保健品", "proj-typo-1": "保健食品", "proj-typo-2": "教育类"}
+    warns = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warns) == 1 and " 2 条" in warns[0]
+    assert not any(s in warns[0] for s in ("proj-", "保健食品", "教育类"))
+    caplog.clear()
+    monkeypatch.setenv(name, json.dumps({"proj-ok": "保健品"}, ensure_ascii=False))
+    with caplog.at_level(logging.WARNING, logger="pipeline.config"):
+        config._env_category_overrides(name)
+    assert not caplog.records
 
 
 def test_judge_scope_override(monkeypatch):

@@ -1,6 +1,7 @@
 """Pipeline configuration — model assignments, retry strategy, constants."""
 
 import json
+import logging
 import os
 
 
@@ -1952,8 +1953,9 @@ JUDGE_TV_CATEGORIES: tuple[str, ...] = (
 )
 # 按项目手工指定品类(projects.id → JUDGE_TV_CATEGORIES 里的一个值),优先于上面的规则。
 # 认不出品类的项目想跑影子,就在可选环境变量 JUDGE_PROJECT_CATEGORY_OVERRIDES 里登记
-# (JSON 对象,{"<projects.id>": "<品类>"});值不在词表里的条目忽略(仍按认不出处理,
-# tests/test_jev_shadow.py 钉着每一条都在词表里)。不设 / 不是 JSON 对象 = 空,只按上面的规则认,
+# (JSON 对象,{"<projects.id>": "<品类>"});值不在词表里的条目 judge_scope 会安静地忽略(仍按认不出处理、
+# 不出境),所以写错一个字就等于没登记。登记的值只在部署环境里,CI 的测试看不到(只钉读法);
+# 读的时候有词表外的值会记一条 warning(只记条数,不记项目 id)。不设 / 不是 JSON 对象 = 空,只按上面的规则认,
 # 认不出就不出境(从严)。公开仓不写项目 id 和客户名:原来写死在这里的几条移出了代码,
 # 老流水线 10-26 起停用,需要时由 owner 在部署环境里配。
 
@@ -1969,8 +1971,13 @@ def _env_category_overrides(name: str) -> dict[str, str]:
         return {}
     if not isinstance(data, dict):
         return {}
-    return {str(k).strip(): v.strip() for k, v in data.items()
-            if isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip()}
+    out = {str(k).strip(): v.strip() for k, v in data.items()
+           if isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip()}
+    bad = sum(1 for v in out.values() if v not in JUDGE_TV_CATEGORIES)
+    if bad:
+        logging.getLogger(__name__).warning(
+            "[config] %s 里有 %d 条的品类不在 TV 统一词表里, 这些项目仍按认不出处理、不出境", name, bad)
+    return out
 
 
 JUDGE_PROJECT_CATEGORY_OVERRIDES: dict[str, str] = _env_category_overrides("JUDGE_PROJECT_CATEGORY_OVERRIDES")
