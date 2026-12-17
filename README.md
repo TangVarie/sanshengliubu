@@ -2,23 +2,17 @@
 
 > **2026-12-13 起先看 [`HANDOFF.md`](HANDOFF.md)**：这个仓现在在用的只有 worker 里的「项目背景卡」线程；下面写的老提示词工具 10-26 以后停用。
 
-> ⚠️ **单租户假设**(2026-05-22 audit R-019 确认)
+> ⚠️ **RLS 与单租户**(现状, 12-17 更新; 原来 2026-05-22 audit R-019 写的是「显式 DISABLE」, 已过时)
 >
-> 本项目当前 schema (`db/schema.sql`) 对 5 张主表
-> (`projects` / `pipeline_runs` / `stage_logs` / `outputs` / `reference_samples`)
-> 显式 `DISABLE ROW LEVEL SECURITY`。这是 **单租户 MVP 假设** —
-> 所有登录到同一个 Supabase project 的用户共享同一份数据。
+> `public` 下 5 张主表(`projects` / `pipeline_runs` / `stage_logs` / `outputs` / `reference_samples`)
+> 在生产上 2026-10-09 起开着 RLS、没有 policy; 授权以姐妹仓 truth-vault 的
+> `schemas/security_rls_public_ssll_tables.sql` 和 `schemas/security_drop_ssll_authenticated_read.sql` 为准。
+> 三省六部只用 service_role 读写(不受 RLS 管)。`db/schema.sql` 也改成了 `ENABLE ROW LEVEL SECURITY`,
+> 重跑不会再把 RLS 关掉; 历史迁移 `db/migrations/002_*.sql` 里还是 DISABLE, 别重跑。
 >
-> 适合:个人 / 单工作室自用,数据互见不是问题。
->
-> 不适合以下场景,如果你要上,请先打开 RLS 并加 `workspace_id` 列后再部署:
-> - 多个客户 / 品牌共用一个 Supabase 实例
-> - 需要 workspace 级别的数据边界
-> - 监管 / 内审要求数据访问审计
->
-> 多租户改造的迁移脚本可见姐妹仓 truth-vault
-> `sanshengliubu-patches/005_multi_tenant_workspaces.sql`,
-> 上线之前请在 staging 跑 + 把现有 `auth.users` 加进默认 workspace。
+> 仍是单租户: 没有 workspace 级隔离, 拿着 service_role 的进程看得到全部数据。
+> 要多客户 / 品牌共用、要 workspace 边界或审计, 先看姐妹仓 truth-vault
+> `sanshengliubu-patches/005_multi_tenant_workspaces.sql`, 在 staging 跑过再上。
 
 一套基于多 Agent 协作的 Prompt 工程生产系统。
 
@@ -80,7 +74,7 @@ pip install -r requirements.txt
 1. 注册 [Supabase](https://supabase.com)（免费）
 2. 新建 Project
 3. 在 SQL Editor 中运行 `db/schema.sql`
-4. 记下 Project URL 和 anon key
+4. 记下 Project URL 和 service_role key(5 张主表开着 RLS、没有 policy, anon key 读不到)
 
 > **已有数据库升级？**
 > `db/schema.sql` 本身已是幂等的（所有对象都用 `IF NOT EXISTS`），直接重跑不会报错、只会补齐新增的索引/字段。

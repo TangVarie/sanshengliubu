@@ -13,8 +13,10 @@
                                autowriter.project_context);默认不起。它和
                                上面的 run 槽位互不相干,其余开关见
                                context_card/settings.py 与 docs/context-card.md。
-  另需 SUPABASE_URL / SUPABASE_KEY / MOONSHOT_API_KEY 等业务密钥,
-  见 .streamlit/secrets.toml.example 与 docs/railway-deploy.md。
+  另需 SUPABASE_URL / SUPABASE_KEY(service_role)。背景卡的模型走中转端口
+  (CONTEXT_LLM_BASE_URL + CONTEXT_LLM_API_KEY, 12-14 起生产就是这样), 用不到
+  MOONSHOT_API_KEY / DEEPSEEK_API_KEY —— 那两个只有停用的老流水线要。
+  现状见 HANDOFF.md 与 docs/context-card.md。
 """
 
 from __future__ import annotations
@@ -66,7 +68,7 @@ def _assert_schema_ready(db) -> None:
     except Exception as e:  # noqa: BLE001
         raise SystemExit(
             "pipeline_runs.queued_action 列不存在 —— 请先在 Supabase 执行 "
-            "db/migrations/007_worker_queue.sql(或重跑 db/schema.sql)。"
+            "db/migrations/007_worker_queue.sql。"
             f"原始错误: {e!r}"
         ) from e
 

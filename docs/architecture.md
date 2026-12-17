@@ -181,7 +181,8 @@ cron schedule 跑,grep 最近 24 小时 stage_logs 的 audit 行,把汇总发 Sl
 
 详见 `README.md` 顶部警告条 + `db/schema.sql` 注释块。简言之:
 
-- 5 张主表显式 `DISABLE ROW LEVEL SECURITY`,是单租户 MVP 的有意选择
+- 5 张主表原来显式 `DISABLE ROW LEVEL SECURITY`; 生产 2026-10-09 起开着 RLS(无 policy, 只用 service_role),
+  `db/schema.sql` 已改成 ENABLE(以 truth-vault `schemas/security_rls_public_ssll_tables.sql` 为准)。没有 workspace 隔离, 仍是单租户
 - 多租户改造方案见姐妹仓 truth-vault 的
   `sanshengliubu-patches/005_multi_tenant_workspaces.sql`
 - `app.py` sidebar caption 每次提醒运营当前模式

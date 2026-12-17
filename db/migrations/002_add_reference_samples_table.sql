@@ -20,4 +20,6 @@ CREATE INDEX IF NOT EXISTS idx_reference_samples_created
     ON reference_samples(created_at DESC);
 
 -- Match the project's RLS setting (currently disabled for dev)
+-- ⚠️ 历史迁移, 勿重跑: 生产上这张表 2026-10-09 起开着 RLS(以 truth-vault schemas/security_rls_public_ssll_tables.sql
+-- 为准), 重跑下面这句会把它关掉。新库直接跑 db/schema.sql(已改成 ENABLE)。
 ALTER TABLE reference_samples DISABLE ROW LEVEL SECURITY;
