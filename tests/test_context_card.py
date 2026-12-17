@@ -426,6 +426,48 @@ def test_revision_unaffordable_keeps_gated_card_and_drops_hard_issues():
     assert [x["name"] for x in card["directions"]] == ["工位上的早餐", "配料表党", "第四个方向"]
 
 
+_REVISE_HARD = {"verdict": "revise", "issues": [
+    {"path": "directions[2].angle", "severity": "hard", "problem": "没有资料支撑", "fix": "删掉"}]}
+
+
+@pytest.mark.parametrize("revise,cls,n_calls", [
+    (LLMError("vendor_error", status=502, transient=True), "vendor_error", 2 * stages.TRANSIENT_ATTEMPTS),
+    ({"__text__": '{"card": {"facts": [', "__stop__": "max_tokens"}, "truncated", 1),
+    (LLMError("bad_request", status=400), "bad_request", 2),
+], ids=["vendor_error", "truncated_at_stage_cap", "bad_request"])
+def test_revision_failure_keeps_gated_card_and_drops_hard_issues(monkeypatch, revise, cls, n_calls):
+    """修订这一步不通(中转出错 / 写到岗位上限截断 / 两档都被拒): 和付不起修订一样, 过了闸门的卡不白扔, 门下的硬伤拿掉;
+    不整版作废、不放回 pending 整版重跑。截断照样在 run.stages 记 truncated。"""
+    monkeypatch.setattr(stages, "RETRY_INITIAL_WAIT", 0.0)
+    d = draft_ok()
+    d["directions"].append({"name": "第四个方向", "angle": "换季时给同事带一瓶的小场景", "fact_ids": ["F1"]})
+    db = make_env()
+    llm = FakeLLM(script(zhongshu=[d], menxia=[_REVISE_HARD], revise=[revise]))
+    assert make_runner(db, llm).tick() == "ready"
+    assert llm.stages() == ["taizi", "zhongshu", "menxia"] + ["revise"] * n_calls     # 没有多余调用
+    r = row(db)
+    assert r["status"] == "ready" and r["error_class"] is None and r["attempts"] == 1
+    card = r["card"]
+    assert card["review"]["verdict"] == r["review"]["verdict"] == "unrevised_failed"
+    assert card["review"]["unresolved"] == [{"path": "directions[2].angle", "dropped": True}]
+    assert [x["name"] for x in card["directions"]] == ["工位上的早餐", "配料表党", "第四个方向"]
+    assert r["run"]["revise_failed"] == cls and r["run"]["stages"][-1]["class"] == cls
+    if cls == "truncated":
+        assert r["run"]["stages"][-1]["cut"] is True
+        assert llm.calls[-1]["max_tokens"] == settings().stage_max_tokens["revise"]
+
+
+def test_revision_failure_on_an_ungated_card_still_fails():
+    """卡本身没过闸门(强制修订)时修订不通: 照旧整版失败, 不合格的卡不落 ready。"""
+    short = draft_ok()
+    short["directions"] = short["directions"][:2]
+    db = make_env()
+    llm = FakeLLM(script(zhongshu=[short], revise=[LLMError("bad_request", status=400)]))
+    assert make_runner(db, llm).tick() == "failed"
+    r = row(db)
+    assert r["error_class"] == "bad_request" and r["card"] is None
+
+
 def test_invalid_card_never_reaches_ready():
     short = draft_ok()
     short["directions"] = short["directions"][:2]
@@ -2292,6 +2334,60 @@ def test_relay_bad_request_on_one_model_swaps_to_the_other(monkeypatch):
     assert run["vendor_swaps"] == 1
     bad = [s for s in run["stages"] if not s["ok"]]
     assert len(bad) == 1 and bad[0]["status"] == 400 and bad[0]["class"] == "bad_request"
+
+
+def _relay_settings(**kw) -> Settings:
+    from context_card.settings import RELAY_THINK_MODEL, RELAY_WRITE_MODEL, relay_stage_models
+
+    return settings(stage_models=relay_stage_models(RELAY_THINK_MODEL, RELAY_WRITE_MODEL),
+                    max_weighted_tokens=Settings().max_weighted_tokens, **kw)
+
+
+def test_relay_timeouts_on_long_materials_fail_as_timeout_not_budget(monkeypatch):
+    """中转挂起: 太子三次超时都按「输入估算 + 输出上限」最坏情况扣, 3.3 万字的资料扣完就付不起另一档了。
+    预算是被超时的估算挤掉的 —— 记 timeout(运营面板不会叫人删资料), 不发多余的请求; 下一次认领连太子都付不起,
+    不放回 pending(放回去也只会 0 调用就记成 budget), 直接 failed。记账照旧: 估算照扣, 上限照样是硬上限。"""
+    from context_card.settings import RELAY_THINK_MODEL
+
+    monkeypatch.setattr(stages, "RETRY_INITIAL_WAIT", 0.0)
+    long_materials = (MATERIALS * (33_000 // len(MATERIALS) + 1))[:33_000]
+    db = make_env(long_materials)
+    llm = FakeLLM(script(taizi=[LLMError("timeout")]))
+    st = _relay_settings()
+    assert make_runner(db, llm, st).tick() == "failed"
+    assert [(c["stage"], c["model"]) for c in llm.calls] == [("taizi", RELAY_THINK_MODEL)] * stages.TRANSIENT_ATTEMPTS
+    r = row(db)
+    assert r["status"] == "failed" and r["error_class"] == "timeout" and r["attempts"] == 1
+    run = r["run"]
+    assert [(s["class"], s["est"]) for s in run["stages"]] == [("timeout", True)] * stages.TRANSIENT_ATTEMPTS
+    assert run["weighted_tokens"] == sum(weighted_tokens(s["model"], s["in"], s["out"]) for s in run["stages"])
+    assert not stages.restart_affordable(long_materials, st, run)
+
+
+def test_relay_timeouts_on_short_materials_still_swap_to_the_other_model(monkeypatch):
+    """资料短时三次超时扣完还付得起: 照旧换另一档一次, 整理成卡。"""
+    from context_card.settings import RELAY_THINK_MODEL, RELAY_WRITE_MODEL
+
+    monkeypatch.setattr(stages, "RETRY_INITIAL_WAIT", 0.0)
+    db = make_env()
+    llm = FakeLLM(script(taizi=[LLMError("timeout")] * stages.TRANSIENT_ATTEMPTS + [TAIZI_OK]))
+    assert make_runner(db, llm, _relay_settings()).tick() == "ready"
+    assert [(c["stage"], c["model"]) for c in llm.calls][:stages.TRANSIENT_ATTEMPTS + 1] == (
+        [("taizi", RELAY_THINK_MODEL)] * stages.TRANSIENT_ATTEMPTS + [("taizi", RELAY_WRITE_MODEL)])
+    r = row(db)
+    assert r["run"]["vendor_swaps"] == 1 and r["card"]["meta"]["models"]["taizi"] == RELAY_WRITE_MODEL
+
+
+def test_timeout_requeues_while_the_next_claim_can_still_afford_taizi(monkeypatch):
+    """超时花掉的估算还没把预算吃光: 照旧放回 pending, 再认领一次。"""
+    monkeypatch.setattr(stages, "RETRY_INITIAL_WAIT", 0.0)
+    db = make_env()
+    llm = FakeLLM(script(zhongshu=[LLMError("timeout")]))
+    st = _relay_settings()
+    assert make_runner(db, llm, st).tick() == "requeued"
+    r = row(db)
+    assert r["status"] == "pending" and r["error_class"] == "timeout"
+    assert stages.restart_affordable(r["materials"], st, r["run"])
 
 
 def test_vendor_llm_relay_goes_only_to_the_relay(monkeypatch):

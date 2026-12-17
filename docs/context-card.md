@@ -133,6 +133,13 @@ worker 收到 SIGTERM: 主循环不再认领; 背景卡线程手上有行时, �
 `vendor_error` · `bad_request` · `budget` · `invalid_card` · `stale` · `attempts` · `internal` · `stopping` · `superseded`。
 `timeout` / `vendor_error` / `internal` / `stopping` 在 attempts 没满时放回 pending, 其余直接 failed;
 同项目已经有更新的一版时不放回, 标 `superseded`。不合格的卡(含写作台契约不收的)永远不落 ready。
+放回之前先看下一次认领付不付得起太子(超时按最坏情况估的花费可能已经把这一行的预算吃光了): 付不起就不放回,
+直接 failed, 类别照记 —— 放回去也只会 0 调用就记成 `budget`。某一步超时过之后预算不够了, 记 `timeout` 不记 `budget`
+(挤掉预算的是超时的估算, 不是资料太长; 只改类别, 估算照扣, 加权上限照样是硬上限)。
+
+修订那一步付不起(`budget`)或不通(上面这些类别, 停机、认领被收回除外)时, 过了闸门的卡照样落 ready: 门下的硬伤直接拿掉,
+`review.verdict` 记 `unrevised_budget` / `unrevised_failed`, `run.revise_failed` 记是哪一类(截断照样在 `run.stages`
+那一行记 `truncated`)。卡本身没过闸门(强制修订)的照旧整版失败。
 
 `truncated`(12-13 加): 模型写到这一岗的输出上限(`stop_reason=max_tokens`)、JSON 不完整。不重调(同样的输入和上限
 多半还截断), 直接 failed; 上限是被这一版剩下的预算压低的算 `budget`。`run.stages` 那一行带 `cut: true`, 回应里有

@@ -14,13 +14,16 @@
                  上限是被这一版剩下的预算压低的, 算 budget 不算 truncated
   content_filter / balance / auth / not_configured / timeout / vendor_error / bad_request
                  两家都不通时, 记最后那一家的类别。balance / auth / not_configured 是要人处理的账户问题;
-                 timeout / vendor_error 可再认领一次
+                 timeout / vendor_error 可再认领一次(下一次认领连太子都付不起时不放回, 直接 failed, 类别照记)。
+                 这一步超时过(按最坏情况估的)之后预算不够了, 也记 timeout 不记 budget(挤掉预算的是那几笔估算)
   budget         加权 token 超上限(整行累计, 含之前几次认领), 立即停, 不再发任何调用
   invalid_card   修订后的卡仍不过校验(最后一道是写作台 deskcore/context.py 的 validate 本身, 带这一版的资料原文)
                  —— 不合格的卡永远不落 ready
   lost_claim     认领被别人收回(心跳失败 / 行被退掉或被人改了)
   stopping       worker 正在停机(放回 pending, 这一次认领退还)
   (runner 写回时另有 superseded: 同项目已经有更新的一版, 这一版不再整理; stale / attempts: 僵尸回收与次数用完)
+修订那一步付不起(budget)或不通(上面这些类别; 停机、认领被收回除外)时, 卡本身合格(过了闸门)就不白扔:
+门下的硬伤直接拿掉, review.verdict 记 unrevised_budget / unrevised_failed(run.revise_failed 记是哪一类)。
 """
 
 from __future__ import annotations
@@ -210,6 +213,21 @@ class Ledger:
         return out
 
 
+def restart_affordable(materials: str, settings: Settings, run: Any) -> bool:
+    """放回 pending 之前: 下一次认领从太子重来, 按这一行已经记下的花费(run 里的累计值, 含超时按最坏情况估的),
+    太子那一步还发不发得出去。发不出去就不用放回了 —— 下一次认领 0 调用就会以 budget 停, 还把真正的原因盖掉。
+    输入只按太子提示词 + 资料字数估(比实际发的略少): 估低了顶多多放回一次, 不会把付得起的挡掉。"""
+    if len(materials or "") < checks.THIN_CHARS:
+        return True                                     # 资料太少不调模型
+    est_in = int((len(prompt("taizi")) + min(len(materials or ""), checks.MAX_MATERIALS_CHARS)) * _TOKENS_PER_CHAR)
+    ledger = Ledger(settings.max_weighted_tokens, prior=prior_spend(run))
+    try:
+        ledger.preflight(est_in, settings.stage_max_tokens["taizi"], settings.stage_models["taizi"][0])
+    except BudgetExceeded:
+        return False
+    return True
+
+
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -288,12 +306,21 @@ class _Caller:
         swapped = False
         json_retry = False
         transient = 0
+        # 这一步有过超时(没拿到用量, 按「输入估算 + 输出上限」最坏情况扣的)。之后预算不够了, 挤掉预算的是那几笔估算,
+        # 真正的原因是中转超时: 记 timeout(可再认领一次), 不记 budget —— 不然运营面板叫人删资料、调上限, 方向错了。
+        # 只改类别, 不改记账: 估算照扣, 加权上限照样是硬上限。
+        timed_out_est = False
         est_in = int(len(system + user) * _TOKENS_PER_CHAR)
         while True:
             stop = self.should_stop()
             if stop:
                 raise StageFailed(stop)
-            max_tokens = self.ledger.preflight(est_in, self.settings.stage_max_tokens[stage], model)
+            try:
+                max_tokens = self.ledger.preflight(est_in, self.settings.stage_max_tokens[stage], model)
+            except BudgetExceeded:
+                if timed_out_est:
+                    raise StageFailed("timeout") from None
+                raise
             t0 = time.monotonic()
             self.ledger.begin(stage=stage, model=model, est_input=est_in, max_tokens=max_tokens)
             try:
@@ -301,11 +328,14 @@ class _Caller:
                                       max_tokens=max_tokens)
             except LLMError as e:
                 billed = e.cls == "timeout"
+                timed_out_est = timed_out_est or billed
                 self.ledger.record(stage=stage, model=model, input_tokens=est_in if billed else 0,
                                    output_tokens=max_tokens if billed else 0,
                                    ms=int((time.monotonic() - t0) * 1000), ok=False, cls=e.cls, estimated=billed,
                                    status=e.status, exc=e.exc_type)
                 if self.ledger.over():
+                    if timed_out_est:
+                        raise StageFailed("timeout") from None
                     raise BudgetExceeded() from None
                 if e.transient and transient < TRANSIENT_ATTEMPTS - 1:
                     transient += 1
@@ -701,6 +731,7 @@ def build_card(job: JobInput, *, llm: LLMClient, settings: Settings,
         unresolved: list[dict] = []
         d2b: dict = {}
         budget_skip = False
+        revise_failed: str | None = None
         before = checks.deepcopy_card(card)
         if need_revise:
             ask = hard + [i for i in issues if i["severity"] == "soft"] + forced
@@ -712,6 +743,14 @@ def build_card(job: JobInput, *, llm: LLMClient, settings: Settings,
                 if forced:
                     raise
                 budget_skip = True
+            except StageFailed as e:
+                # 修订这一步不通(中转出错 / 超时 / 截断 / 被拒 / JSON 两次坏): 和付不起修订一样, 卡本身合格就不白扔,
+                # 门下的硬伤直接拿掉(原来整版作废, vendor_error / timeout 还会整版重跑一遍)。不合格的卡、停机、
+                # 认领被收回照旧整版停。截断照样在 run.stages 那一行记 truncated(D-218), run 里另记 revise_failed。
+                if forced or e.cls in ("stopping", "lost_claim"):
+                    raise
+                revise_failed = e.cls
+                run_extra["revise_failed"] = e.cls
             else:
                 rev_card = rv.get("card") if isinstance(rv.get("card"), dict) else rv
                 card, d2b = checks.apply_d2(rev_card, verified=verified, category=category,
@@ -727,6 +766,8 @@ def build_card(job: JobInput, *, llm: LLMClient, settings: Settings,
 
     if budget_skip:
         review_verdict = "unrevised_budget"
+    elif revise_failed:
+        review_verdict = "unrevised_failed"
     elif not need_revise:
         review_verdict = "approved"
     else:

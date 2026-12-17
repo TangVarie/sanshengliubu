@@ -36,7 +36,7 @@ from typing import Any, Callable
 
 from context_card import checks
 from context_card.settings import THINKING_STAGES, Settings, load
-from context_card.stages import BuildResult, JobInput, Ledger, build_card, prior_spend
+from context_card.stages import BuildResult, JobInput, Ledger, build_card, prior_spend, restart_affordable
 from context_card.store import ContextStore, month_start_iso, parse_ts
 
 logger = logging.getLogger("context_card")
@@ -378,6 +378,15 @@ class ContextRunner:
         except Exception as exc:  # noqa: BLE001
             logger.warning("[context] row=%s 退还认领失败(%s)", _id8(row["id"]), type(exc).__name__)
 
+    def _restart_affordable(self, row: dict, run: dict) -> bool:
+        """可重试的失败(超时 / 中转出错)放回 pending 之前: 下一次认领连太子都付不起(超时按最坏情况估的花费把这一行的
+        预算吃光了), 就不放回, 直接按这次的类别 failed —— 放回去也只会 0 调用就记成 budget, 运营面板会叫人删资料。"""
+        if restart_affordable(str(row.get("materials") or ""), self.settings, run):
+            return True
+        logger.info("[context] row=%s 下一次认领连太子都付不起(weighted=%s), 不放回, 直接 failed(类别照记)",
+                    _id8(row.get("id")), run.get("weighted_tokens", 0))
+        return False
+
     def _write_back(self, row: dict, token: str, attempts: int, result: BuildResult, ms: int) -> str:
         now = self.clock().isoformat()
         run = dict(result.run)
@@ -392,7 +401,8 @@ class ContextRunner:
             fields = {"status": "failed", "run": run, "error_class": "superseded", "heartbeat_at": now}
             outcome = "failed"
         elif result.retryable and (result.error_class == "stopping"
-                                   or attempts - refunded < self.settings.max_attempts):
+                                   or (attempts - refunded < self.settings.max_attempts
+                                       and self._restart_affordable(row, run))):
             if result.error_class == "stopping":
                 refunded += 1                       # 停机打断不算一次
             fields = {"status": "pending", "run": run, "error_class": result.error_class,
