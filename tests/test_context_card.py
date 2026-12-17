@@ -2413,6 +2413,78 @@ def test_timeout_requeues_while_the_next_claim_can_still_afford_taizi(monkeypatc
     assert stages.restart_affordable(r["materials"], st, r["run"])
 
 
+def test_timeout_estimates_from_an_earlier_claim_still_fail_as_timeout(monkeypatch):
+    """第一次认领中书两档各超时三次, 估算扣掉一大块, 太子还付得起 → 放回 pending; 第二次认领太子照常整理完, 轮到中书
+    付不起了。挤掉预算的是上一次认领的超时估算(run.est_weighted_tokens 跨认领累计), 去掉就够 → 记 timeout 不记 budget。
+    记账照旧: 估算照扣、整行累计, 上限照样是硬上限(中书没发出去)。"""
+    monkeypatch.setattr(stages, "RETRY_INITIAL_WAIT", 0.0)
+    long_materials = (MATERIALS * (33_000 // len(MATERIALS) + 1))[:33_000]
+    db = make_env(long_materials)
+    st = dataclasses.replace(_relay_settings(), max_weighted_tokens=600_000)
+    llm = FakeLLM(script(taizi=[TAIZI_OK, dict(TAIZI_OK, __usage__=(30000, 29000))],
+                         zhongshu=[LLMError("timeout")] * (2 * stages.TRANSIENT_ATTEMPTS) + [draft_ok()]))
+    assert make_runner(db, llm, st).tick() == "requeued"
+    run1 = row(db)["run"]
+    est1 = sum(weighted_tokens(s["model"], s["in"], s["out"]) for s in run1["stages"] if s["est"])
+    assert row(db)["error_class"] == "timeout" and est1 > 0 and run1["est_weighted_tokens"] == est1
+    n1 = len(llm.calls)
+    assert make_runner(db, llm, st, clock=lambda: NOW + timedelta(minutes=5)).tick() == "failed"
+    assert llm.stages()[n1:] == ["taizi"]                                    # 中书付不起, 没发出去
+    r = row(db)
+    assert r["error_class"] == "timeout" and r["attempts"] == 2
+    run = r["run"]
+    assert run["est_weighted_tokens"] == est1 and run["prior_weighted"] == run1["weighted_tokens"]
+    assert run["weighted_tokens"] == run1["weighted_tokens"] + weighted_tokens(run["stages"][0]["model"], 30000, 29000)
+
+
+def _taizi_timeouts_then(write_reply) -> list:
+    return [LLMError("timeout")] * stages.TRANSIENT_ATTEMPTS + [write_reply]
+
+
+@pytest.mark.parametrize("cap,taizi_usage,menxia,outcome", [
+    (650_000, (3000, 21000), [APPROVE], "failed"),
+    (730_000, (5000, 30000), [{"__text__": '{"verdict": "appr', "__stop__": "max_tokens"}], "requeued"),
+], ids=["next_stage_unaffordable", "next_stage_cut_at_a_lowered_cap"])
+def test_timeout_estimates_from_an_earlier_stage_fail_as_timeout(monkeypatch, cap, taizi_usage, menxia, outcome):
+    """同一次认领: 太子思考档三次超时(按最坏情况扣), 换写作档整理完; 后面的岗位付不起、或者上限被压低后截断。
+    压低预算的全是前面那几笔超时估算(去掉就够) → 记 timeout, 不记 budget。下一次认领付不付得起太子照旧决定放不放回。"""
+    monkeypatch.setattr(stages, "RETRY_INITIAL_WAIT", 0.0)
+    db = make_env()
+    st = dataclasses.replace(_relay_settings(), max_weighted_tokens=cap)
+    llm = FakeLLM(script(taizi=_taizi_timeouts_then(dict(TAIZI_OK, __usage__=taizi_usage)), menxia=menxia))
+    assert make_runner(db, llm, st).tick() == outcome
+    r = row(db)
+    assert r["error_class"] == "timeout"
+    assert stages.restart_affordable(r["materials"], st, r["run"]) == (outcome == "requeued")
+    assert r["run"]["est_weighted_tokens"] == sum(
+        weighted_tokens(s["model"], s["in"], s["out"]) for s in r["run"]["stages"] if s["est"])
+    if menxia == [APPROVE]:
+        assert llm.stages()[-1] == "taizi"                                   # 中书付不起, 没发出去
+    else:
+        assert llm.stages()[-1] == "menxia" and r["run"]["stages"][-1]["class"] == "truncated"
+        assert llm.calls[-1]["max_tokens"] < _relay_settings().stage_max_tokens["menxia"]
+
+
+def test_squeezed_by_timeouts_only_when_dropping_the_estimates_is_enough():
+    """只改类别的判断: 没有超时估算、或者去掉估算照样不够(真花掉的就超了) → 还是 budget。"""
+    model = CHEAP_MODEL
+    w_in, w_out = stages.token_weights(model)
+    assert not stages.Ledger(1000).squeezed_by_timeouts()
+    assert not stages.Ledger(1000, prior={"weighted": 1200}).squeezed_by_timeouts()             # 没有估算
+    assert stages.Ledger(1000, prior={"weighted": 1200, "est_weighted": 300}).squeezed_by_timeouts()
+    assert not stages.Ledger(1000, prior={"weighted": 1200, "est_weighted": 100}).squeezed_by_timeouts()
+    big = int(100_000 * w_out)
+    led = stages.Ledger(big, prior={"weighted": big - 10, "est_weighted": big // 2})
+    with pytest.raises(stages.BudgetExceeded):
+        led.preflight(0, 5000, model)
+    assert led.squeezed_by_timeouts(est_input=0, max_tokens=5000, model=model)
+    assert not stages.Ledger(big, prior={"weighted": big - 10, "est_weighted": 5}).squeezed_by_timeouts(
+        est_input=0, max_tokens=5000, model=model)
+    # 跨认领: run 里的累计值读得回来; 估算不会比总花费还大
+    assert stages.prior_spend({"weighted_tokens": 10, "est_weighted_tokens": 7})["est_weighted"] == 7
+    assert stages.Ledger(1000, prior={"weighted": 10, "est_weighted": 99}).est_weighted == 10
+
+
 def test_vendor_llm_relay_goes_only_to_the_relay(monkeypatch):
     """真起一个本地 HTTP 端口当中转: 请求打到 /v1/messages, 带的是中转的钥匙, 而且是流式(stream=true);
     不碰原来的 vendor 路由; 不思考的岗位显式关思考、开思考的岗位不发; 用量把缓存的 token 也算进输入; SDK 自己不重试。"""

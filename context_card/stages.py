@@ -11,11 +11,12 @@
                  或者 revise 却没有一条读得懂的 issue, 也算
   truncated      输出写到上限被截断(stop_reason=max_tokens)、JSON 不完整: 不重调(同样的输入和上限多半还截断),
                  立即停。是系统这边的问题(太子、门下思考得太长把上限吃满 / 上限定小了), 重传没用。
-                 上限是被这一版剩下的预算压低的, 算 budget 不算 truncated
+                 上限是被这一版剩下的预算压低的, 算 budget 不算 truncated(压低上限的全是超时估算时算 timeout, 见下)
   content_filter / balance / auth / not_configured / timeout / vendor_error / bad_request
                  两家都不通时, 记最后那一家的类别。balance / auth / not_configured 是要人处理的账户问题;
                  timeout / vendor_error 可再认领一次(下一次认领连太子都付不起时不放回, 直接 failed, 类别照记)。
-                 这一步超时过(按最坏情况估的)之后预算不够了, 也记 timeout 不记 budget(挤掉预算的是那几笔估算)
+                 预算不够了、但这一行有过超时按最坏情况估的花费(同一步、前面的岗位、之前几次认领都算, 累计在
+                 run.est_weighted_tokens), 而且去掉这部分就够: 也记 timeout 不记 budget(挤掉预算的是那几笔估算)
   budget         加权 token 超上限(整行累计, 含之前几次认领), 立即停, 不再发任何调用
   invalid_card   修订后的卡仍不过校验(最后一道是写作台 deskcore/context.py 的 validate 本身, 带这一版的资料原文)
                  —— 不合格的卡永远不落 ready
@@ -99,7 +100,8 @@ class BuildResult:
 
 
 def prior_spend(run: Any) -> dict:
-    """行上 run jsonb 记的、这一行之前几次认领已经花掉的(累计值): {"weighted", "cost_usd", "calls"}。"""
+    """行上 run jsonb 记的、这一行之前几次认领已经花掉的(累计值): {"weighted", "cost_usd", "calls", "est_weighted"}。
+    est_weighted 是 weighted 里超时按最坏情况估的那部分(没拿到用量的请求)。"""
     run = run if isinstance(run, dict) else {}
 
     def _num(key: str, cast: Callable[[Any], Any]) -> Any:
@@ -108,7 +110,7 @@ def prior_spend(run: Any) -> dict:
         except (TypeError, ValueError):
             return cast(0)
     return {"weighted": _num("weighted_tokens", int), "cost_usd": _num("cost_usd", float),
-            "calls": _num("llm_calls", int)}
+            "calls": _num("llm_calls", int), "est_weighted": _num("est_weighted_tokens", int)}
 
 
 class Ledger:
@@ -116,7 +118,8 @@ class Ledger:
 
     加权上限管的是**一行**(这一版资料)的全部认领, 不是一次认领: ``prior`` 是这一行之前几次认领已经花掉的
     (行上 run 里的累计值), 从它往上记。写回的 weighted_tokens / cost_usd / llm_calls 都是累计值,
-    prior_* 是之前的那部分, stages 只列这一次认领的请求。
+    prior_* 是之前的那部分, stages 只列这一次认领的请求。est_weighted_tokens(也是累计值)是其中超时按最坏情况估的那部分,
+    预算不够时用来判断该记 timeout 还是 budget(squeezed_by_timeouts)。
 
     心跳线程和停机交回时会从另一个线程读 as_run(), 所以读写都在锁里; 正在路上的那个请求(发出去了还没回来)
     在 as_run() 里按最坏情况(输入估算 + 输出上限)算进去、标 in_flight —— 进程这时被杀, 厂商照样可能计费。"""
@@ -133,15 +136,32 @@ class Ledger:
         self.weighted = self.prior_weighted
         self.cost_usd = self.prior_cost_usd
         self.calls = self.prior_calls
+        self.est_weighted = min(int(p.get("est_weighted") or 0), self.weighted)
+
+    def _allowed(self, spent: int, est_input: int, max_tokens: int, model: str) -> int:
+        w_in, w_out = token_weights(model)
+        room = self.cap - spent - est_input * w_in
+        return min(int(max_tokens), int(room / w_out)) if room > 0 else 0
 
     def preflight(self, est_input: int, max_tokens: int, model: str) -> int:
         """发之前: 按这个模型的实价, 剩下的预算还够写多少输出(不超过岗位上限)。不够 _MIN_OUTPUT_TOKENS 就不发。"""
-        w_in, w_out = token_weights(model)
-        room = self.cap - self.weighted - est_input * w_in
-        allowed = min(int(max_tokens), int(room / w_out)) if room > 0 else 0
+        allowed = self._allowed(self.weighted, est_input, max_tokens, model)
         if allowed < _MIN_OUTPUT_TOKENS:
             raise BudgetExceeded()
         return allowed
+
+    def squeezed_by_timeouts(self, est_input: int = 0, max_tokens: int = 0, model: str = "",
+                             need: int = _MIN_OUTPUT_TOKENS) -> bool:
+        """预算不够了, 怪不怪超时: 这一行(含之前几次认领)有超时按最坏情况估的花费, 而且去掉这部分预算就够。
+        不给 model: 问的是已经超了上限那一刻(去掉估算还在上限内吗); 给了: 问这一步发之前, 去掉估算能不能给到
+        need 个输出 token。只用来定类别, 不改记账。"""
+        with self._lock:
+            est, spent = self.est_weighted, self.weighted
+        if est <= 0:
+            return False
+        if not model:
+            return spent - est <= self.cap
+        return self._allowed(spent - est, est_input, max_tokens, model) >= need
 
     @staticmethod
     def _row(stage: str, model: str, input_tokens: int, output_tokens: int, ms: int, ok: bool,
@@ -173,10 +193,13 @@ class Ledger:
             row["status"] = status
         if exc and isinstance(exc, str) and exc.isidentifier():
             row["exc"] = exc[:60]
+        w = weighted_tokens(model, input_tokens, output_tokens)
         with self._lock:
             self._inflight = None
             self.calls += 1
-            self.weighted += weighted_tokens(model, input_tokens, output_tokens)
+            self.weighted += w
+            if estimated:
+                self.est_weighted += w
             self.cost_usd += cost
             self.stages.append(row)
 
@@ -192,7 +215,7 @@ class Ledger:
     def as_run(self, **extra: Any) -> dict:
         with self._lock:
             stages = [dict(x) for x in self.stages]
-            calls, weighted, cost = self.calls, self.weighted, self.cost_usd
+            calls, weighted, cost, est = self.calls, self.weighted, self.cost_usd, self.est_weighted
             f = dict(self._inflight) if self._inflight else None
         if f:
             row, c = self._row(f["stage"], f["model"], f["in"], f["out"],
@@ -203,6 +226,8 @@ class Ledger:
             "stages": stages,
             "llm_calls": calls,
             "weighted_tokens": weighted,
+            # 路上那个请求(in_flight)不算进来: 那是停机时的最坏估算, 不是超时。
+            "est_weighted_tokens": est,
             "max_weighted_tokens": self.cap,
             "cost_usd": round(cost, 6),
             "prior_calls": self.prior_calls,
@@ -306,21 +331,26 @@ class _Caller:
         swapped = False
         json_retry = False
         transient = 0
-        # 这一步有过超时(没拿到用量, 按「输入估算 + 输出上限」最坏情况扣的)。之后预算不够了, 挤掉预算的是那几笔估算,
-        # 真正的原因是中转超时: 记 timeout(可再认领一次), 不记 budget —— 不然运营面板叫人删资料、调上限, 方向错了。
-        # 只改类别, 不改记账: 估算照扣, 加权上限照样是硬上限。
-        timed_out_est = False
         est_in = int(len(system + user) * _TOKENS_PER_CHAR)
+        cap = int(self.settings.stage_max_tokens[stage])
+
+        def _short(**kw: Any) -> Exception:
+            # 预算不够了。这一行有过超时(没拿到用量, 按「输入估算 + 输出上限」最坏情况扣的; 这一步、前面的岗位、之前几次
+            # 认领都算), 而且去掉那几笔估算就够: 挤掉预算的是估算, 真正的原因是中转超时 —— 记 timeout(可再认领一次),
+            # 不记 budget, 不然运营面板叫人删资料、调上限, 方向错了。只改类别, 不改记账: 估算照扣, 加权上限照样是硬上限。
+            return StageFailed("timeout") if self.ledger.squeezed_by_timeouts(**kw) else BudgetExceeded()
+
         while True:
             stop = self.should_stop()
             if stop:
                 raise StageFailed(stop)
             try:
-                max_tokens = self.ledger.preflight(est_in, self.settings.stage_max_tokens[stage], model)
+                max_tokens = self.ledger.preflight(est_in, cap, model)
             except BudgetExceeded:
-                if timed_out_est:
-                    raise StageFailed("timeout") from None
-                raise
+                raise _short(est_input=est_in, max_tokens=cap, model=model) from None
+            # 上限被剩下的预算压低了, 而且去掉超时估算就能给满: 这一步要是截断了, 怪的是超时(发之前算, 不算这次的用量)。
+            cap_cut_by_timeouts = max_tokens < cap and self.ledger.squeezed_by_timeouts(
+                est_input=est_in, max_tokens=cap, model=model, need=cap)
             t0 = time.monotonic()
             self.ledger.begin(stage=stage, model=model, est_input=est_in, max_tokens=max_tokens)
             try:
@@ -328,15 +358,12 @@ class _Caller:
                                       max_tokens=max_tokens)
             except LLMError as e:
                 billed = e.cls == "timeout"
-                timed_out_est = timed_out_est or billed
                 self.ledger.record(stage=stage, model=model, input_tokens=est_in if billed else 0,
                                    output_tokens=max_tokens if billed else 0,
                                    ms=int((time.monotonic() - t0) * 1000), ok=False, cls=e.cls, estimated=billed,
                                    status=e.status, exc=e.exc_type)
                 if self.ledger.over():
-                    if timed_out_est:
-                        raise StageFailed("timeout") from None
-                    raise BudgetExceeded() from None
+                    raise _short() from None
                 if e.transient and transient < TRANSIENT_ATTEMPTS - 1:
                     transient += 1
                     self.transient_retries += 1
@@ -358,7 +385,7 @@ class _Caller:
                                cut=cut, thought=bool(r.get("thought")))
             self.models_used[stage] = model
             if self.ledger.over():
-                raise BudgetExceeded()
+                raise _short()
             text = str(r.get("text") or "")
             data = _extract_json(text) if text else {"_parse_error": "empty"}
             extracted = isinstance(data, dict) and "_parse_error" not in data
@@ -370,11 +397,12 @@ class _Caller:
                     ok = False
             if not extracted and cut:
                 # 写到上限被截断、JSON 拿不出来: 同样的输入、同样的上限再调一次多半还截断, 不白花第二次。上限是被
-                # 这一版剩下的预算压低的 → 算 budget(修订那一步走「付不起就不修」); 否则 truncated(系统问题, 重传没用)。
+                # 这一版剩下的预算压低的 → 算 budget(修订那一步走「付不起就不修」; 压低上限的全是超时估算时算 timeout,
+                # 见 cap_cut_by_timeouts); 否则 truncated(系统问题, 重传没用)。
                 # JSON 拿得出来、只是内容读不懂(门下的 verdict 不对)的, 哪怕也写到了上限, 照旧当坏 JSON 重调一次。
                 self.ledger.mark_last("truncated")
-                if max_tokens < int(self.settings.stage_max_tokens[stage]):
-                    raise BudgetExceeded()
+                if max_tokens < cap:
+                    raise StageFailed("timeout") if cap_cut_by_timeouts else BudgetExceeded()
                 raise StageFailed("truncated")
             if not ok:
                 self.ledger.mark_last("invalid_json")

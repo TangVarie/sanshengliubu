@@ -136,15 +136,17 @@ worker 收到 SIGTERM: 主循环不再认领; 背景卡线程手上有行时, �
 `timeout` / `vendor_error` / `internal` / `stopping` 在 attempts 没满时放回 pending, 其余直接 failed;
 同项目已经有更新的一版时不放回, 标 `superseded`。不合格的卡(含写作台契约不收的)永远不落 ready。
 放回之前先看下一次认领付不付得起太子(超时按最坏情况估的花费可能已经把这一行的预算吃光了): 付不起就不放回,
-直接 failed, 类别照记 —— 放回去也只会 0 调用就记成 `budget`。某一步超时过之后预算不够了, 记 `timeout` 不记 `budget`
-(挤掉预算的是超时的估算, 不是资料太长; 只改类别, 估算照扣, 加权上限照样是硬上限)。
+直接 failed, 类别照记 —— 放回去也只会 0 调用就记成 `budget`。预算不够了(下一步付不起、上限被压低后截断、超了上限),
+而这一行有过超时按最坏情况估的花费(这一步、前面的岗位、之前几次认领都算, 累计记在 `run.est_weighted_tokens`),
+去掉这部分就够: 记 `timeout` 不记 `budget`(挤掉预算的是超时的估算, 不是资料太长; 只改类别, 估算照扣, 加权上限照样是
+硬上限)。去掉估算照样不够的(真花掉的就超了), 还是 `budget`。停机时还在路上的那个请求的估算不算超时, 不进 `est_weighted_tokens`。
 
 修订那一步付不起(`budget`)或不通(上面这些类别, 停机、认领被收回除外)时, 过了闸门的卡照样落 ready: 门下的硬伤直接拿掉,
 `review.verdict` 记 `unrevised_budget` / `unrevised_failed`, `run.revise_failed` 记是哪一类(截断照样在 `run.stages`
 那一行记 `truncated`)。卡本身没过闸门(强制修订)的照旧整版失败。
 
 `truncated`(12-13 加): 模型写到这一岗的输出上限(`stop_reason=max_tokens`)、JSON 不完整。不重调(同样的输入和上限
-多半还截断), 直接 failed; 上限是被这一版剩下的预算压低的算 `budget`。`run.stages` 那一行带 `cut: true`, 回应里有
+多半还截断), 直接 failed; 上限是被这一版剩下的预算压低的算 `budget`(压低上限的全是超时估算时算 `timeout`, 见上)。`run.stages` 那一行带 `cut: true`, 回应里有
 思考块的再带 `thought: true`(只有布尔)。12-13 HATHERINE 两版就是这样: DeepSeek V4 默认开着思考, 思考吃满太子
 当时的 6000, 正文写一半就断了 —— 当时还记成 `invalid_json`。owner 定照样思考, 上限放宽(见上「思考」); 思考特别长、
 把放宽后的上限也吃满时, 仍然记 `truncated`。
