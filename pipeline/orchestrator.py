@@ -5395,7 +5395,7 @@ class PipelineOrchestrator:
             # 认不出品类就当可能是处方药,一个请求都不发。
             return {"status": "skipped", "reason": "category_unrecognized",
                     "detail": ("brief 的品类认不出属于 TV 统一词表哪一类,按从严处理不出境;"
-                               "在 config.JUDGE_PROJECT_CATEGORY_OVERRIDES 里给这个项目指定品类即可"),
+                               "在环境变量 JUDGE_PROJECT_CATEGORY_OVERRIDES(JSON 对象)里给这个项目指定品类即可"),
                     "bank": bank, "scope": scope}
         _tripped = getattr(self, "_jev_circuit", None)
         if _tripped:

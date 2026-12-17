@@ -1,0 +1,9 @@
+# D-235（扶摇ROC 1.0）：文本文件一律以 LF 入库（姐妹仓 D-232 / D-233 有几轮把整文件转成了 CRLF，git blame / diff 失效）。
+* text=auto eol=lf
+# 数据导出的 CSV 原样保存（字段里可能有换行），不做换行转换。
+*.csv -text
+*.xlsx binary
+*.png binary
+*.jpg binary
+*.webp binary
+*.woff2 binary

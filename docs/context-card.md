@@ -46,7 +46,9 @@ owner 12-14 定: 全部改用 owner 给的中转端口, 不再调 Kimi、DeepSee
 
 每一步不通(被拒、模型下线、额度用完、瞬时重试用完)换另一档一次。12-14 在端口上按真实大小的资料(约 3.3 万字)试过:
 两个都一次给出合法 JSON, 一份 40～70 秒, 连发四次没有失败; 同一把钥匙同时最多 5 个请求(背景卡一次只发一个)。
-要换模型: 改 worker 的 `CONTEXT_MODEL_THINK` / `CONTEXT_MODEL_WRITE` 重部署就行(端口上有哪些模型: 带钥匙 GET `/v1/models`)。
+要换模型: 换成实价表(见下「开关」那一节末尾)里**有**的模型, 改 worker 的 `CONTEXT_MODEL_THINK` / `CONTEXT_MODEL_WRITE` 重部署就行(端口上有哪些模型: 带钥匙 GET `/v1/models`)。
+换成表里**没有**的, 要先在 `context_card/settings.py` 的 `PRICE_PER_M` 加一行(按中转站价目表折算, 口径见实价表那段)再发版,
+只改变量不够: 没价的按两张表里最贵的价算, 预算管得住, 但一版资料多半以 `budget` 停下; 启动日志会对没价的模型警告一句。
 只配了其中一个变量 = 当没配, 退回原来的路由, 启动日志 `route=vendors` 并提醒一句。钥匙只放 Railway 服务变量,
 不进 `Settings`、不进日志; 地址也不进日志。用量把读缓存、写缓存的 token 也按原价算进输入(中转背后有的上游每次带几千
 token 的固定前缀), 偏保守。
@@ -133,9 +135,18 @@ worker 收到 SIGTERM: 主循环不再认领; 背景卡线程手上有行时, �
 `vendor_error` · `bad_request` · `budget` · `invalid_card` · `stale` · `attempts` · `internal` · `stopping` · `superseded`。
 `timeout` / `vendor_error` / `internal` / `stopping` 在 attempts 没满时放回 pending, 其余直接 failed;
 同项目已经有更新的一版时不放回, 标 `superseded`。不合格的卡(含写作台契约不收的)永远不落 ready。
+放回之前先看下一次认领付不付得起太子(超时按最坏情况估的花费可能已经把这一行的预算吃光了): 付不起就不放回,
+直接 failed, 类别照记 —— 放回去也只会 0 调用就记成 `budget`。预算不够了(下一步付不起、上限被压低后截断、超了上限),
+而这一行有过超时按最坏情况估的花费(这一步、前面的岗位、之前几次认领都算, 累计记在 `run.est_weighted_tokens`),
+去掉这部分就够: 记 `timeout` 不记 `budget`(挤掉预算的是超时的估算, 不是资料太长; 只改类别, 估算照扣, 加权上限照样是
+硬上限)。去掉估算照样不够的(真花掉的就超了), 还是 `budget`。停机时还在路上的那个请求的估算不算超时, 不进 `est_weighted_tokens`。
+
+修订那一步付不起(`budget`)或不通(上面这些类别, 停机、认领被收回除外)时, 过了闸门的卡照样落 ready: 门下的硬伤直接拿掉,
+`review.verdict` 记 `unrevised_budget` / `unrevised_failed`, `run.revise_failed` 记是哪一类(截断照样在 `run.stages`
+那一行记 `truncated`)。卡本身没过闸门(强制修订)的照旧整版失败。
 
 `truncated`(12-13 加): 模型写到这一岗的输出上限(`stop_reason=max_tokens`)、JSON 不完整。不重调(同样的输入和上限
-多半还截断), 直接 failed; 上限是被这一版剩下的预算压低的算 `budget`。`run.stages` 那一行带 `cut: true`, 回应里有
+多半还截断), 直接 failed; 上限是被这一版剩下的预算压低的算 `budget`(压低上限的全是超时估算时算 `timeout`, 见上)。`run.stages` 那一行带 `cut: true`, 回应里有
 思考块的再带 `thought: true`(只有布尔)。12-13 HATHERINE 两版就是这样: DeepSeek V4 默认开着思考, 思考吃满太子
 当时的 6000, 正文写一半就断了 —— 当时还记成 `invalid_json`。owner 定照样思考, 上限放宽(见上「思考」); 思考特别长、
 把放宽后的上限也吃满时, 仍然记 `truncated`。
@@ -163,7 +174,7 @@ Kimi 主力档 0.95 / 4.00; DeepSeek Flash 0.30 / 1.20; DeepSeek V4 Pro 1.32 / 3
 一律按高峰价算, 偏保守。`run.stages[].cost_usd` 和加权 token 都按这个价。这张表没有的模型去主流水线的价目表
 (`pipeline/config.py`, 有 kimi-k3 等)查; 两边都没有按两张表里最贵的价算(宁可多算)。主流水线那张表 DeepSeek 两档
 还是 8 月的旧价, 所以这三个先查背景卡这张。中转的两个模型按中转站自己的价目表折算(输入 = 2 × 模型倍率 × 分组倍率,
-取这个模型能走的分组里最贵的; 输出 = 输入 × 补全倍率), 单位是中转站的「美元额度」, 实付一般更低, 偏保守。换模型: 改 `settings.py` 的 `stage_models`; 新模型两张表都没价时测试会拦。
+取这个模型能走的分组里最贵的; 输出 = 输入 × 补全倍率), 单位是中转站的「美元额度」, 实付一般更低, 偏保守。换模型: 没配中转时改 `settings.py` 的 `stage_models`, 新模型两张表都没价时测试会拦; 走中转时用 `CONTEXT_MODEL_*` 换, 不经过测试 —— 新模型没价要先在 `PRICE_PER_M` 加一行再发版(启动日志会警告)。
 
 ## 数据边界
 

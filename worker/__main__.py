@@ -13,8 +13,11 @@
                                autowriter.project_context);默认不起。它和
                                上面的 run 槽位互不相干,其余开关见
                                context_card/settings.py 与 docs/context-card.md。
-  另需 SUPABASE_URL / SUPABASE_KEY / MOONSHOT_API_KEY 等业务密钥,
-  见 .streamlit/secrets.toml.example 与 docs/railway-deploy.md。
+  另需 SUPABASE_URL / SUPABASE_KEY(service_role)。背景卡的模型走中转端口
+  (CONTEXT_LLM_BASE_URL + CONTEXT_LLM_API_KEY, 12-14 起生产就是这样), 用不到
+  MOONSHOT_API_KEY / DEEPSEEK_API_KEY —— 那两个只有停用的老流水线要(都不配时
+  init_api_config 会抛, main 只记一条 warning 照常起背景卡线程)。
+  现状见 HANDOFF.md 与 docs/context-card.md。
 """
 
 from __future__ import annotations
@@ -58,17 +61,46 @@ def _handle_sigterm(signum, frame):  # noqa: ARG001
     _STOP.set()
 
 
+# 启动自检读不到库(网络抖动、Supabase 5xx)时依次等这么多秒再试; 都试完还不通就记 warning 照常启动。
+_SCHEMA_RETRY_DELAYS = (2, 5, 10)
+
+
+def _is_missing_column(e: BaseException) -> bool:
+    """只有「列不存在」才算 schema 没就绪: 42703(Postgres)、PGRST204(PostgREST 的 schema cache),
+    或者错误文字里同时有 column 和 does not exist。"""
+    text = f"{getattr(e, 'code', '') or ''} {e} {e!r}".lower()
+    if "42703" in text or "pgrst204" in text:
+        return True
+    return "column" in text and "does not exist" in text
+
+
 def _assert_schema_ready(db) -> None:
     """worker 模式依赖 pipeline_runs.queued_action(migration 007)。
-    缺列时立刻响亮失败,而不是在第一次入队/认领时抛晦涩的 42703。"""
-    try:
-        db.client.table("pipeline_runs").select("queued_action").limit(1).execute()
-    except Exception as e:  # noqa: BLE001
-        raise SystemExit(
-            "pipeline_runs.queued_action 列不存在 —— 请先在 Supabase 执行 "
-            "db/migrations/007_worker_queue.sql(或重跑 db/schema.sql)。"
-            f"原始错误: {e!r}"
-        ) from e
+    缺列时立刻响亮失败,而不是在第一次入队/认领时抛晦涩的 42703。
+    别的错(网络抖动、Supabase 5xx)不当成缺列: 按 _SCHEMA_RETRY_DELAYS 退避重试,
+    还不通就记 warning 照常启动 —— 背景卡线程不能因为部署那一刻库没连上就起不来。"""
+    delays = list(_SCHEMA_RETRY_DELAYS)
+    while True:
+        try:
+            db.client.table("pipeline_runs").select("queued_action").limit(1).execute()
+            return
+        except Exception as e:  # noqa: BLE001
+            if _is_missing_column(e):
+                raise SystemExit(
+                    "pipeline_runs.queued_action 列不存在 —— 请先在 Supabase 执行 "
+                    "db/migrations/007_worker_queue.sql。"
+                    f"原始错误: {e!r}"
+                ) from e
+            if not delays:
+                logger.warning(
+                    "[worker] 启动自检一直读不到 pipeline_runs(%s),不当成缺列,照常启动",
+                    type(e).__name__,
+                )
+                return
+            delay = delays.pop(0)
+            logger.info("[worker] 启动自检读不到 pipeline_runs(%s),%ss 后重试", type(e).__name__, delay)
+            if _STOP.wait(delay):
+                return  # 等的时候收到停止信号: 不再试, 主循环也不会再跑
 
 
 def _requeue_zombies(db, active_run_ids: set[str], stale_seconds: int) -> int:
@@ -222,7 +254,14 @@ def main() -> None:
 
     db = SupabaseClient.get_instance()
     _assert_schema_ready(db)
-    init_api_config()
+    try:
+        init_api_config()
+    except Exception as e:  # noqa: BLE001
+        # MOONSHOT_API_KEY / DEEPSEEK_API_KEY 一个都没配(也没有 Vertex、claude_relay_presets)时它会抛。
+        # 只有停用的老流水线和「没配中转」的背景卡要这些; 背景卡走中转用不到, 不能因此让 worker 起不来。
+        logger.warning(
+            "[worker] 厂商模型接入没配(%s): 老流水线跑不了, 背景卡走中转不受影响", type(e).__name__,
+        )
 
     logger.info(
         "[worker] 启动 %s · poll=%ss · concurrent=%s · zombie_scan=%ss · auto_resume=%s",

@@ -157,9 +157,12 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_reference_samples_tv_note_id_unique
 --
 -- 如果你不确定走哪条路线, 默认就停在单租户。改这块代码前请先看 README。
 -- ════════════════════════════════════════════════════════════════════
--- 禁用 RLS（单租户假设；多租户场景见上方注释）
-ALTER TABLE projects DISABLE ROW LEVEL SECURITY;
-ALTER TABLE pipeline_runs DISABLE ROW LEVEL SECURITY;
-ALTER TABLE stage_logs DISABLE ROW LEVEL SECURITY;
-ALTER TABLE outputs DISABLE ROW LEVEL SECURITY;
-ALTER TABLE reference_samples DISABLE ROW LEVEL SECURITY;
+-- 开 RLS(不加 policy): 生产上这 5 张表 2026-10-09 起开着 RLS, 授权以姐妹仓 truth-vault 的
+-- schemas/security_rls_public_ssll_tables.sql 和 schemas/security_drop_ssll_authenticated_read.sql 为准。
+-- 三省六部只用 service_role(不受 RLS 管)读写。原来这里是 DISABLE, 重跑本文件会把生产上的 RLS 悄悄关掉,
+-- 已改成 ENABLE; 别再改回去。
+ALTER TABLE projects ENABLE ROW LEVEL SECURITY;
+ALTER TABLE pipeline_runs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE stage_logs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE outputs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE reference_samples ENABLE ROW LEVEL SECURITY;
