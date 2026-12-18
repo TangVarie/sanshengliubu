@@ -10,9 +10,9 @@
 
 worker 里多了第二条认领线程 `knowledge_draft`（`KNOWLEDGE_DRAFT_JOBS=1` 才起，和背景卡线程、老主循环都互不相干）：认领写作台 `autowriter.knowledge_draft_jobs`（aw 迁移 030）里运营在面板上下的单子，先用面板采的小红书摘要定题，再用**模型自带的网页搜索**逐题查权威出处，给行业知识包起草**待核**条目（经写作台自己的 `knowledge.add_drafts`，只新增、不改已有的、不碰包头）。出处必须是那一次真搜到的链接，帖子站不算。运营在面板上核过才给写手。说明、变量、上线顺序和失败类别见 `docs/knowledge-draft.md`。
 
-- 上线前先在 worker 的 shell 里跑一次 `python -m knowledge_draft.probe`，确认中转端口能用模型自带的搜索（搜了 0 次就别开）。
+- 上线前先探一次：worker 设 `KNOWLEDGE_DRAFT_PROBE_ON_START=1`，看启动日志里那段 JSON，`ok_searches` 大于 0 才开（看完删掉这个变量）。12-18 探过背景卡那个中转：搜了 0 次，它不跑模型自带的搜索；所以起草用自己的钥匙 `KNOWLEDGE_DRAFT_API_KEY`（默认官方 API，价按官方价），见 `docs/knowledge-draft.md`。
 - 写作台 `deskcore/knowledge.py` 的逐字节副本在 `context_card/desk_contract/knowledge.py`，sha 钉在同目录 `__init__.py`；写作台改了就原样拷过来改 sha，别手改。
-- 预算：一单 `KNOWLEDGE_DRAFT_JOB_USD`（默认 6 美元）、一个月 `KNOWLEDGE_DRAFT_MONTHLY_USD`（默认 60 美元）。急停：把 `KNOWLEDGE_DRAFT_JOBS` 去掉重部署（排队的单子留着，开回来接着做）。
+- 预算：一单 `KNOWLEDGE_DRAFT_JOB_USD`（默认 10 美元）、一个月 `KNOWLEDGE_DRAFT_MONTHLY_USD`（默认 60 美元）。急停：把 `KNOWLEDGE_DRAFT_JOBS` 去掉重部署（排队的单子留着，开回来接着做）。
 
 ## 线上跑着什么
 

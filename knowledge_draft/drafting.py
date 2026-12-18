@@ -33,6 +33,7 @@ from knowledge_draft.llm import CallError
 from knowledge_draft.settings import (
     BATCH_TOPICS,
     EST_TOKENS_PER_SEARCH,
+    RELAY_PRICE_MULTIPLIER,
     RESEARCH_MAX_TOKENS,
     SEARCH_USES_CAP,
     TOPICS_MAX_TOKENS,
@@ -66,10 +67,12 @@ def _num(v: Any, kind=int):
 class Ledger:
     """这一单的账(累计值, 从之前几次认领记下的往上记)。线程安全: 心跳线程读 as_result()。"""
 
-    def __init__(self, model: str, cap_usd: float, prior: dict | None = None):
+    def __init__(self, model: str, cap_usd: float, prior: dict | None = None,
+                 multiplier: float = RELAY_PRICE_MULTIPLIER):
         import threading
         prior = prior if isinstance(prior, dict) else {}
         self.model = model
+        self.multiplier = float(multiplier)            # 官方价乘几(Settings.price_multiplier)
         self.cap = float(cap_usd)
         self.cost = _num(prior.get("cost_usd"), float)
         self.searches = _num(prior.get("searches"))
@@ -85,10 +88,10 @@ class Ledger:
         tokens_in = int(prompt_chars) + int(max_searches) * EST_TOKENS_PER_SEARCH
         if max_searches:
             tokens_in *= 2
-        return cost_usd(self.model, tokens_in, int(max_tokens)) + int(max_searches) * WEB_SEARCH_USD
+        return self.price(tokens_in, int(max_tokens), int(max_searches))
 
     def price(self, input_tokens: float, output_tokens: float, searches: float = 0) -> float:
-        return cost_usd(self.model, input_tokens, output_tokens) + int(searches) * WEB_SEARCH_USD
+        return cost_usd(self.model, input_tokens, output_tokens, self.multiplier) + int(searches) * WEB_SEARCH_USD
 
     def affordable(self, est: float) -> bool:
         with self._lock:
@@ -110,7 +113,7 @@ class Ledger:
 
     def charge(self, input_tokens: int, output_tokens: int, searches: int) -> None:
         with self._lock:
-            self.cost += cost_usd(self.model, input_tokens, output_tokens) + int(searches) * WEB_SEARCH_USD
+            self.cost += self.price(input_tokens, output_tokens, searches)
             self.searches += int(searches)
             self.calls += 1
             self.in_flight = 0.0
@@ -119,8 +122,7 @@ class Ledger:
         """失败的请求: 失败之前回来的那几段照实入账; 超时(上游可能已经算钱了)按这次的最坏估计入账; 4xx 不计费。"""
         p = err.partial
         with self._lock:
-            spent = cost_usd(self.model, p.get("input_tokens", 0), p.get("output_tokens", 0)) \
-                + int(p.get("searches", 0)) * WEB_SEARCH_USD
+            spent = self.price(p.get("input_tokens", 0), p.get("output_tokens", 0), p.get("searches", 0))
             if err.cls == "timeout" or (err.cls == "vendor_error" and err.transient):
                 spent = max(spent, est)
             self.cost += spent

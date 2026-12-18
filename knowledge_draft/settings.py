@@ -8,9 +8,19 @@
                                      no_web_search(面板说「中转可能不支持模型自带的网页搜索」), 一分钱不多花。价先查下面的
                                      PRICE_PER_M(写作台模型库的 Claude 档), 再查背景卡的价目表; 都没有的按最贵的价算(预算
                                      照样管得住)。这一档总是会思考(思考也算在输出上限里), 所以两步的输出上限放得宽。
-  KNOWLEDGE_DRAFT_ROUTE              relay = 走背景卡同一个中转端口(CONTEXT_LLM_BASE_URL + CONTEXT_LLM_API_KEY, 两个都配了
-                                     才算); pipeline = 走主流水线的模型路由(pipeline.agents.get_client_for_model, claude-*
-                                     落在当前激活的 Claude 中转)。不设: 配了中转就 relay, 否则 pipeline。
+  KNOWLEDGE_DRAFT_API_KEY            起草自己的钥匙(owner 在 Railway 上填, 不进日志、不放 Settings)。配了就走 own: 起草单独走
+                                     这把钥匙对应的端口, 不和背景卡共用中转。12-18 在 worker 里探过, 背景卡那个中转不跑模型
+                                     自带的网页搜索(把搜索当成要我们自己执行的工具交回来, 一次都没搜), 所以起草要单独的端口。
+  KNOWLEDGE_DRAFT_BASE_URL           起草端口的地址; 不设 = Anthropic 官方 API(OFFICIAL_BASE_URL)。换别的中转时填它的地址
+                                     (写不写结尾的 /v1 都行), 那个中转得真跑 web_search 服务端工具, 上线前先探。
+  KNOWLEDGE_DRAFT_PRICE_MULTIPLIER   价按官方价乘几, 0.1～10。不设: own 走官方 API = 1(官方价); 别的端口 = RELAY_PRICE_MULTIPLIER
+                                     (写作台那个中转的倍率, 偏保守)。只影响预算怎么算, 不影响请求。
+  KNOWLEDGE_DRAFT_PROBE_ON_START     1 = worker 每次启动在后台跑一次 probe(同 python -m knowledge_draft.probe, 约 $0.03),
+                                     结果打在日志里; 不管 KNOWLEDGE_DRAFT_JOBS 开没开。探完把它删掉(不然每次部署都探一次)。
+  KNOWLEDGE_DRAFT_ROUTE              own = 上面那把钥匙; relay = 走背景卡同一个中转端口(CONTEXT_LLM_BASE_URL +
+                                     CONTEXT_LLM_API_KEY, 两个都配了才算); pipeline = 走主流水线的模型路由
+                                     (pipeline.agents.get_client_for_model, claude-* 落在当前激活的 Claude 中转)。不设: 配了
+                                     起草钥匙就 own, 否则配了中转就 relay, 否则 pipeline。点名的那条没配齐就照不设的规矩选。
   KNOWLEDGE_DRAFT_SEARCH_TOOL        web_search 工具的版本, 默认 web_search_20250305(基础版, 认得的端口最多); 端口和模型
                                      支持时可换 web_search_20260318(动态过滤, Claude 4.6 及以后)。
   KNOWLEDGE_DRAFT_JOB_USD            一单最多花多少美元(含它的全部认领、重试和搜索费), 默认 10(默认模型按中转价, 20 条
@@ -25,14 +35,16 @@
   KNOWLEDGE_DRAFT_MAX_ATTEMPTS       每单最多认领几次, 默认 2(停机打断的那次退还, 不算)。
   KNOWLEDGE_DRAFT_CALL_TIMEOUT_SECONDS 单次模型请求超时, 默认 600(墙钟硬上限再加 60)。带搜索的请求一次要一两分钟。
 
-花多少按实价算: token 用本文件的 cost_usd(先查 PRICE_PER_M, 再查背景卡同一张价目表), 搜索每次 WEB_SEARCH_USD。
-钥匙(CONTEXT_LLM_API_KEY)不放 Settings、不进日志, runner 起客户端时直接从环境变量读。
+花多少按实价算: token 用本文件的 cost_usd(写作台模型库的 Claude 档按官方价 × price_multiplier, 别的查背景卡同一张
+价目表), 搜索每次 WEB_SEARCH_USD。
+钥匙(KNOWLEDGE_DRAFT_API_KEY / CONTEXT_LLM_API_KEY)不放 Settings、不进日志, 起客户端时用 endpoint_key() 直接从环境变量读。
 """
 
 from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
+from urllib.parse import urlsplit
 
 DEFAULT_MODEL = "claude-opus-5-5"
 # 写作台模型库里的 Claude 档(美元 / 百万 token: 输入, 输出), 和 autowriter/config.py 的 MODEL_PRICING 同一个算法:
@@ -46,6 +58,8 @@ _OFFICIAL_PER_M = {
 PRICE_PER_M: dict[str, tuple[float, float]] = {
     m: (round(i * RELAY_PRICE_MULTIPLIER, 4), round(o * RELAY_PRICE_MULTIPLIER, 4)) for m, (i, o) in _OFFICIAL_PER_M.items()
 }
+OFFICIAL_BASE_URL = "https://api.anthropic.com"
+ROUTES = ("own", "relay", "pipeline")
 SEARCH_TOOLS = ("web_search_20250305", "web_search_20260318")
 WEB_SEARCH_USD = 0.01              # Claude 的网页搜索 $10 / 1000 次; 中转按它自己的价, 这里偏保守按官方价记
 SEARCH_USES_CAP = 10               # 一次请求最多搜几次
@@ -71,11 +85,14 @@ def _env_float(name: str, default: float, *, minimum: float = 0.0) -> float:
         return default
 
 
-def cost_usd(model: str, input_tokens: float, output_tokens: float) -> float:
-    """这一档的价先查 PRICE_PER_M(写作台模型库的 Claude 档), 没有再查背景卡的价目表(那边没有的按最贵的算)。"""
-    if model in PRICE_PER_M:
-        p_in, p_out = PRICE_PER_M[model]
-        return (float(input_tokens) * p_in + float(output_tokens) * p_out) / 1_000_000
+def cost_usd(model: str, input_tokens: float, output_tokens: float,
+             multiplier: float = RELAY_PRICE_MULTIPLIER) -> float:
+    """写作台模型库的 Claude 档按官方价 × multiplier(默认中转倍率, 即 PRICE_PER_M); 没有再查背景卡的价目表(那边没有的
+    按最贵的算, 不乘)。"""
+    if model in _OFFICIAL_PER_M:
+        p_in, p_out = _OFFICIAL_PER_M[model]
+        m = float(multiplier)
+        return (float(input_tokens) * p_in * m + float(output_tokens) * p_out * m) / 1_000_000
     from context_card.settings import cost_usd as card_cost
     return card_cost(model, input_tokens, output_tokens)
 
@@ -99,8 +116,9 @@ def _model_name(name: str, default: str) -> str:
 class Settings:
     jobs_enabled: bool = False
     model: str = DEFAULT_MODEL
-    route: str = "pipeline"                     # relay / pipeline
-    relay_base_url: str = field(default="", repr=False)
+    route: str = "pipeline"                     # own / relay / pipeline
+    endpoint_base_url: str = field(default="", repr=False)   # own / relay 的端口地址; pipeline 空着
+    price_multiplier: float = RELAY_PRICE_MULTIPLIER
     search_tool: str = SEARCH_TOOLS[0]
     job_usd: float = 10.0
     monthly_usd: float = 60.0
@@ -111,21 +129,34 @@ class Settings:
     call_timeout_seconds: float = 600.0
 
 
+def _multiplier(route: str, own_base: str) -> float:
+    raw = (os.environ.get("KNOWLEDGE_DRAFT_PRICE_MULTIPLIER") or "").strip()
+    try:
+        v = float(raw)
+        if 0.1 <= v <= 10:
+            return v
+    except ValueError:
+        pass
+    return 1.0 if (route == "own" and not own_base) else RELAY_PRICE_MULTIPLIER
+
+
 def load() -> Settings:
     base = (os.environ.get("CONTEXT_LLM_BASE_URL") or "").strip()
-    has_key = bool((os.environ.get("CONTEXT_LLM_API_KEY") or "").strip())
-    relay_ok = bool(base) and has_key
+    relay_ok = bool(base) and bool((os.environ.get("CONTEXT_LLM_API_KEY") or "").strip())
+    own_ok = bool((os.environ.get("KNOWLEDGE_DRAFT_API_KEY") or "").strip())
+    own_base = (os.environ.get("KNOWLEDGE_DRAFT_BASE_URL") or "").strip()
+    ready = {"own": own_ok, "relay": relay_ok, "pipeline": True}
     route = (os.environ.get("KNOWLEDGE_DRAFT_ROUTE") or "").strip().lower()
-    if route not in ("relay", "pipeline"):
-        route = "relay" if relay_ok else "pipeline"
-    if route == "relay" and not relay_ok:
-        route = "pipeline"
+    if route not in ROUTES or not ready[route]:
+        route = next(r for r in ROUTES if ready[r])
+    endpoint = {"own": own_base or OFFICIAL_BASE_URL, "relay": base, "pipeline": ""}[route]
     tool = (os.environ.get("KNOWLEDGE_DRAFT_SEARCH_TOOL") or "").strip()
     return Settings(
         jobs_enabled=(os.environ.get("KNOWLEDGE_DRAFT_JOBS") or "").strip() == "1",
         model=_model_name("KNOWLEDGE_DRAFT_MODEL", DEFAULT_MODEL),
         route=route,
-        relay_base_url=base if route == "relay" else "",
+        endpoint_base_url=endpoint,
+        price_multiplier=_multiplier(route, own_base),
         search_tool=tool if tool in SEARCH_TOOLS else SEARCH_TOOLS[0],
         job_usd=_env_float("KNOWLEDGE_DRAFT_JOB_USD", 10.0, minimum=0.1),
         monthly_usd=_env_float("KNOWLEDGE_DRAFT_MONTHLY_USD", 60.0, minimum=0.1),
@@ -135,3 +166,16 @@ def load() -> Settings:
         max_attempts=_env_int("KNOWLEDGE_DRAFT_MAX_ATTEMPTS", 2, minimum=1),
         call_timeout_seconds=_env_float("KNOWLEDGE_DRAFT_CALL_TIMEOUT_SECONDS", 600.0, minimum=10.0),
     )
+
+
+def endpoint_key(settings: Settings) -> str:
+    """这条路由的钥匙, 从环境变量现读(不放 Settings、不进日志)。pipeline 用流水线自己的, 回空串。"""
+    name = {"own": "KNOWLEDGE_DRAFT_API_KEY", "relay": "CONTEXT_LLM_API_KEY"}.get(settings.route)
+    return (os.environ.get(name) or "").strip() if name else ""
+
+
+def endpoint_host(settings: Settings) -> str:
+    """日志里只打端口的主机名(不打路径、不打钥匙)。pipeline 回 "pipeline"。"""
+    if not settings.endpoint_base_url:
+        return "pipeline"
+    return urlsplit(settings.endpoint_base_url).hostname or "?"

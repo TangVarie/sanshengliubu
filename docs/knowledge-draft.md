@@ -35,27 +35,31 @@
 |---|---|---|
 | `KNOWLEDGE_DRAFT_JOBS` | 关 | `1` 才起线程。 |
 | `KNOWLEDGE_DRAFT_MODEL` | 写作台模型库里最强的 Opus 档（`settings.DEFAULT_MODEL`） | 起草知识要的是对，量又不大，所以默认用一线的；想省钱换模型库里的 Sonnet 档。要能用模型自带的网页搜索。价先查 `knowledge_draft/settings.py` 的 `PRICE_PER_M`（写作台模型库的 Claude 档：官方价 × 中转倍率 1.8，和写作台同一个算法），再查背景卡的价目表；都没有的按最贵的价算，换模型库以外的先在 `PRICE_PER_M` 加一行再发版。这一档总是会思考，输出上限（含思考）定题 16000、查证 32000。 |
-| `KNOWLEDGE_DRAFT_ROUTE` | 配了中转就 `relay` | `relay` 走背景卡同一个中转端口（`CONTEXT_LLM_BASE_URL` + `CONTEXT_LLM_API_KEY`）；`pipeline` 走主流水线的模型路由（`claude-*` 落在当前激活的 Claude 中转）。 |
+| `KNOWLEDGE_DRAFT_API_KEY` | 不配 | **起草自己的钥匙**（owner 在 Railway 的 worker 服务上填，不进日志）。配了就走 `own`：起草单独走这把钥匙的端口，不和背景卡共用中转。12-18 在 worker 里探过，背景卡那个中转不跑模型自带的网页搜索（把搜索当成要我们自己执行的工具交回来，`stop_reason=tool_use`、搜了 0 次），所以起草要单独的端口。 |
+| `KNOWLEDGE_DRAFT_BASE_URL` | Anthropic 官方 API | 起草端口的地址；不填就是官方 API（`settings.OFFICIAL_BASE_URL`）。换别的中转就填它的地址（写不写结尾的 `/v1` 都行），那个中转得真跑 `web_search` 服务端工具，上线前先探。 |
+| `KNOWLEDGE_DRAFT_PRICE_MULTIPLIER` | 官方 API = 1，别的端口 = 1.8 | 价按官方价乘几（0.1～10），只影响预算怎么算。 |
+| `KNOWLEDGE_DRAFT_PROBE_ON_START` | 不配 | `1` = worker 每次启动在后台跑一次 probe（约 $0.03），结果打在日志里，不管开关开没开。探完删掉，不然每次部署都探一次。 |
+| `KNOWLEDGE_DRAFT_ROUTE` | 有起草钥匙就 `own`，否则配了中转就 `relay`，否则 `pipeline` | `own` 走上面那把钥匙；`relay` 走背景卡同一个中转端口（`CONTEXT_LLM_BASE_URL` + `CONTEXT_LLM_API_KEY`）；`pipeline` 走主流水线的模型路由（`claude-*` 落在当前激活的 Claude 中转；12-18 worker 上没有激活的 Claude 中转）。点名的那条没配齐，就照不设的规矩选。 |
 | `KNOWLEDGE_DRAFT_SEARCH_TOOL` | `web_search_20250305` | 基础版，认得的端口最多；端口和模型都支持时可换 `web_search_20260318`。 |
 | `KNOWLEDGE_DRAFT_JOB_USD` | 10 | 一单最多花多少美元（含它的全部认领、重试和搜索费）。默认模型按中转价，20 条一单够做完。 |
 | `KNOWLEDGE_DRAFT_MONTHLY_USD` | 60 | 一个月（北京时间）全部单子最多花多少。到了以后排队的单子一律记 `monthly_cap`。 |
 | `KNOWLEDGE_DRAFT_SEARCHES_PER_TOPIC` | 3 | 每个题最多搜几次。 |
 | `KNOWLEDGE_DRAFT_STALE_MINUTES` / `_MAX_ATTEMPTS` / `_POLL_SECONDS` / `_CALL_TIMEOUT_SECONDS` | 20 / 2 / 30 / 600 | 僵尸回收、最多认领几次、轮询、单次请求超时。 |
 
-花多少按实价算：token 用 `knowledge_draft.settings.cost_usd`（缓存的 token 也按原价，偏保守），搜索按 Claude 官方价每次 $0.01。一单 20 条用默认模型按中转价估大概 $4～7（以单子上记的 `result.cost_usd` 为准；月度上限 $60 大约够 10 单上下）。每次发请求之前、以及心跳时，都把到目前为止的花费写进单子的 `result.cost_usd`（含正在跑的那次请求的预留），进程被强杀也不少记。
+花多少按实价算：token 用 `knowledge_draft.settings.cost_usd`（写作台模型库的 Claude 档按官方价 × `KNOWLEDGE_DRAFT_PRICE_MULTIPLIER`；缓存的 token 也按原价，偏保守），搜索按 Claude 官方价每次 $0.01。一单 20 条用默认模型按官方价估大概 $2～4（按中转倍率 1.8 是 $4～7）（以单子上记的 `result.cost_usd` 为准；月度上限 $60 大约够 10 单上下）。每次发请求之前、以及心跳时，都把到目前为止的花费写进单子的 `result.cost_usd`（含正在跑的那次请求的预留），进程被强杀也不少记。
 
 ## 4. 上线顺序
 
 1. aw#229 合并，生产库跑迁移 030（owner 点头）。
 2. linkcheck 面板的「自动起草」上线（下单、采小红书摘要、看单子状态）。
-3. **先探一次**：在 worker 服务的 shell 里跑 `python -m knowledge_draft.probe`。它发一个很小的带搜索的请求（约 $0.05～0.15），打印路由、模型、搜了几次、真搜成几次（`ok_searches`）、搜到几个能用的出处、估算花费，不打印钥匙、不写库。`"verdict": "能用自带搜索"` 才往下走；搜了 0 次说明中转端口或这个模型不支持自带搜索，换 `KNOWLEDGE_DRAFT_MODEL` / `KNOWLEDGE_DRAFT_ROUTE` 再探；「搜索出错了」看 `search_errors`。
-4. worker 设 `KNOWLEDGE_DRAFT_JOBS=1` 重部署。启动日志有一行 `[knowledge] 知识起草线程启动 · … · table=ok · packs=ok · route=… · model=…`。
+3. **先探一次**：worker 服务上设 `KNOWLEDGE_DRAFT_PROBE_ON_START=1`（Railway 上改变量会自动重部署），启动日志里会有 `[knowledge] 启动探针` 和一段 JSON，看完把这个变量删掉；有 shell 的话也可以直接跑 `python -m knowledge_draft.probe`。它发一个很小的带搜索的请求（约 $0.05～0.15），打印路由、端口主机名、模型、价的倍率、搜了几次、真搜成几次（`ok_searches`）、搜到几个能用的出处、估算花费，不打印钥匙、不写库。`"verdict": "能用自带搜索"` 才往下走；搜了 0 次说明这个端口或这个模型不支持自带搜索（12-18 背景卡那个中转就是这样），配 `KNOWLEDGE_DRAFT_API_KEY`（官方 API，或 `KNOWLEDGE_DRAFT_BASE_URL` 指向一个真跑 web_search 的中转）再探；「搜索出错了」看 `search_errors`。
+4. worker 设 `KNOWLEDGE_DRAFT_JOBS=1` 重部署。启动日志有一行 `[knowledge] 知识起草线程启动 · … · table=ok · packs=ok · route=own · host=api.anthropic.com · model=… · price=x1.0 …`。
 
 ## 5. 单子停下来的类别（面板翻成中文，见 aw `knowledge_drafts.ERROR_WORDS`）
 
 | 类别 | 原因 | 怎么办 |
 |---|---|---|
-| `no_web_search` | 第一批查证一次都没搜，或端口不认 web_search 工具 | 跑 probe；换模型或路由 |
+| `no_web_search` | 第一批查证一次都没搜，或端口不认 web_search 工具 | 跑 probe；配起草自己的钥匙 `KNOWLEDGE_DRAFT_API_KEY`，或换模型 |
 | `budget` | 到了单子预算 | 已经起草的留着；还要就再下一单，或调高 `KNOWLEDGE_DRAFT_JOB_USD` |
 | `monthly_cap` | 这个月的额度用完了 | 等下个月或调高 `KNOWLEDGE_DRAFT_MONTHLY_USD`（要 owner 点头） |
 | `model_error` | 连不上、一直 5xx / 超时、搜索服务一直不可用（`class=search_unavailable`）（都重试过了），或欠费、钥匙不对 | 看 worker 日志的 `class=`；中转站后台看额度和钥匙 |

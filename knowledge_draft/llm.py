@@ -169,14 +169,14 @@ def read_response(resp: Any) -> dict:
 
 
 class SearchLLM:
-    """真实调用。给了中转(relay_base_url + relay_api_key)只走中转端口; 否则 pipeline 的模型路由。"""
+    """真实调用。给了端口(base_url + api_key: 起草自己的钥匙, 或背景卡的中转)只走那个端口; 否则 pipeline 的模型路由。"""
 
     def __init__(self, *, timeout_seconds: float, search_tool_type: str,
-                 relay_base_url: str = "", relay_api_key: str = ""):
+                 base_url: str = "", api_key: str = ""):
         self.timeout = float(timeout_seconds)
         self.search_tool_type = search_tool_type
-        key = str(relay_api_key or "").strip()
-        root = relay_root(relay_base_url)
+        key = str(api_key or "").strip()
+        root = relay_root(base_url)
         self._relay = (root, key) if (root and key) else None     # 钥匙只留在客户端里, 不放在会被打印的属性上
         self._relay_client: Any = None
         self._lock = threading.Lock()
