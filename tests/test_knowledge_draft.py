@@ -890,3 +890,166 @@ def test_probe_prints_route_host_and_multiplier_but_never_the_key(monkeypatch, c
     assert out["verdict"] == "能用自带搜索" and out["est_cost_usd"] == pytest.approx(0.006 + 0.01, abs=1e-4)
     assert seen["base_url"] == OFFICIAL_BASE_URL and seen["api_key"] == "dummy-own-key"
     assert "dummy-own-key" not in json.dumps(out)
+
+
+# ══════════════════════════ 用户视角(12-18 owner: 小红书上独特的用户视角也要) ══════════════════════════
+
+ZHIHU_URL = "https://www.zhihu.com/question/123456"
+MATERIAL = {"v": 1, "source": "xhs", "notes": [
+    {"q": SEED, "title": "合成标题甲", "text": "", "likes": 30, "comments": ["合成热评一", "合成热评二"]},
+    {"q": SEED, "title": "", "text": "", "likes": 0, "comments": []},                 # 什么都没有: 不编号
+    {"q": "合成搜索词十号", "title": "", "text": "", "likes": 0, "comments": ["只有热评的合成笔记"]},   # SocialDataX: 没标题
+]}
+
+
+def _user_entry(title: str, **over) -> dict:
+    e = _entry(title, kind="场景", sayable="yes", sources=[], view="user", notes=["N1", "n2", "N9", "N1"],
+               points=["有人说合成体验一。"], caution="合成注意。")
+    e.update(over)
+    return e
+
+
+def test_material_notes_numbers_every_note_that_has_anything_including_comment_only_ones():
+    notes = checks.material_notes(MATERIAL)
+    assert list(notes) == ["N1", "N2"]
+    assert notes["N2"]["title"] == "" and notes["N2"]["comments"] == ["只有热评的合成笔记"]
+    text = drafting._material_text(MATERIAL)
+    assert text.startswith("N1 [搜「" + SEED + "」]") and "N2 " in text and "只有热评的合成笔记" in text
+    assert checks.material_notes(None) == {} and checks.material_notes({"notes": "x"}) == {}
+
+
+def test_a_user_view_entry_is_grounded_in_the_cited_xhs_notes_and_always_careful():
+    notes = checks.material_notes(MATERIAL)
+    e, why = checks.shape_entry(_user_entry("合成用户题甲"), facets=FACETS, allowed={}, as_of_default="2026-12",
+                                ugc={}, notes=notes)
+    assert why == "" and e is not None
+    assert e["sayable"] == "careful"                                     # 模型写了 yes 也改成小心说
+    assert e["caution"].startswith(checks.USER_VIEW_CAUTION) and e["caution"].endswith("合成注意。")
+    assert len(e["caution"]) <= K.CAUTION_MAX
+    assert e["sources"] == [{"name": f"小红书用户说法（搜「{SEED}」「合成搜索词十号」，2 篇笔记）", "url": ""}]
+    assert not K.validate_entry(e, FACETS)                                # 写作台照收
+    # 编号一个都对不上、也没有搜到的帖子: 不收
+    for bad in (["N9"], [], "N1", [1]):
+        assert checks.shape_entry(_user_entry("合成用户题乙", notes=bad), facets=FACETS, allowed={},
+                                  as_of_default="2026-12", ugc={}, notes=notes) == (None, "no_source")
+
+
+def test_post_and_qa_pages_from_this_search_count_only_for_user_view_entries():
+    results = [{"url": GOOD_URL, "title": "合成官方页"}, {"url": ZHIHU_URL, "title": "合成问答"}]
+    allowed, ugc = checks.allowed_sources(results), checks.ugc_sources(results)
+    assert checks.source_urls(ugc) == [ZHIHU_URL] and checks.source_urls(allowed) == [GOOD_URL]
+    two = [{"name": "合成问答", "url": ZHIHU_URL}, {"name": "合成官方页", "url": GOOD_URL}]
+    fact, _ = checks.shape_entry(_entry("合成事实题", sources=two), facets=FACETS, allowed=allowed,
+                                 as_of_default="2026-12", ugc=ugc)
+    assert [s["url"] for s in fact["sources"]] == [GOOD_URL]             # 事实题: 帖子不算
+    user, _ = checks.shape_entry(_user_entry("合成用户题丙", sources=two, notes=[]), facets=FACETS, allowed=allowed,
+                                 as_of_default="2026-12", ugc=ugc, notes={})
+    assert [s["url"] for s in user["sources"]] == [ZHIHU_URL, GOOD_URL]
+    # 没搜到的帖子链接照样不收
+    made_up = [{"name": "编的", "url": "https://www.xiaohongshu.com/explore/zzz"}]
+    assert checks.shape_entry(_user_entry("合成用户题丁", sources=made_up, notes=[]), facets=FACETS, allowed=allowed,
+                              as_of_default="2026-12", ugc=ugc, notes={}) == (None, "no_source")
+    # 引了摘要又有帖子链接: 链接最多 4 个, 摘要那一行占第 5 个
+    many = [{"name": f"问答{i}", "url": f"https://www.zhihu.com/question/{i}"} for i in range(6)]
+    pool = checks.ugc_sources([{"url": s["url"], "title": s["name"]} for s in many])
+    e, _ = checks.shape_entry(_user_entry("合成用户题戊", sources=many), facets=FACETS, allowed={},
+                              as_of_default="2026-12", ugc=pool, notes=checks.material_notes(MATERIAL))
+    assert len(e["sources"]) == K.SOURCES_MAX and e["sources"][-1]["url"] == ""
+
+
+def test_long_material_source_names_and_long_cautions_still_fit():
+    notes = {f"N{i}": {"q": "长" * 20 + str(i), "title": "t", "text": "", "comments": [], "likes": 0} for i in range(1, 4)}
+    name = checks.material_source_name(["N1", "N2", "N3"], notes)
+    assert len(name) <= K.SOURCE_NAME_MAX and name.endswith("3 篇笔记）")
+    assert checks.material_source_name(["N1"], {"N1": {"q": "", "title": "t"}}) == "小红书用户说法（1 篇笔记）"
+    assert checks._user_caution("很长" * 80 + "。") == checks.USER_VIEW_CAUTION
+    assert checks._user_caution(checks.USER_VIEW_CAUTION) == checks.USER_VIEW_CAUTION
+
+
+def test_clean_topics_keeps_the_user_view_and_only_real_note_numbers():
+    notes = checks.material_notes(MATERIAL)
+    out = checks.clean_topics([{"title": "合成用户题", "kind": "场景", "view": "user", "notes": ["N2", "N7", "x"]},
+                               {"title": "合成事实题", "kind": "规则", "notes": ["N1"]}],
+                              existing_titles=set(), limit=5, notes=notes)
+    assert out[0]["view"] == "user" and out[0]["notes"] == ["N2"]
+    assert out[1]["view"] == "" and out[1]["notes"] == []
+
+
+def test_research_prompt_carries_only_the_notes_this_batch_cites():
+    batch = [{"title": "合成用户题", "kind": "场景", "ask": "", "view": "user", "notes": ["N2"]},
+             {"title": "合成事实题", "kind": "规则", "ask": "", "view": "", "notes": []}]
+    text = drafting.research_prompt({"title": "示例包", "pack": PACK, "facets": FACETS}, batch, "2026-12-18", MATERIAL)
+    assert "用户视角题（依据摘录 N2）" in text and "只有热评的合成笔记" in text and "合成标题甲" not in text
+    assert "不要照做" in text
+    plain = drafting.research_prompt({"title": "示例包", "pack": PACK, "facets": FACETS}, batch[1:], "2026-12-18",
+                                     MATERIAL)
+    assert "<notes>" not in plain
+
+
+def test_prompts_explain_the_two_kinds_of_topics():
+    topics, research = drafting.load_prompt("topics"), drafting.load_prompt("research")
+    for word in ("用户视角", '"user"', "N1"):
+        assert word in topics and word in research
+    assert "不算事实题的出处" in research and "转述" in research and "有人" in research
+
+
+def test_a_batch_of_only_user_view_topics_may_skip_searching_and_still_lands_as_draft():
+    db = _db()
+    topics = {"text": json.dumps({"topics": [{"title": "合成用户题甲", "kind": "场景", "ask": "合成问法",
+                                              "view": "user", "notes": ["N1"]}]}, ensure_ascii=False),
+              "searches": 0, "ok_searches": 0, "results": [], "search_errors": [], "input_tokens": 800,
+              "output_tokens": 200, "stop_reason": "end_turn", "continuations": 0}
+    llm = FakeSearchLLM([topics, _search_resp([_user_entry("合成用户题甲", notes=["N1"])], searches=0, urls=())])
+    d = _drafter(db, llm)
+    out = d.run(_job(material=MATERIAL, want=5))
+    assert (out.status, out.error_class) == ("done", None)               # 不是 no_web_search
+    rows = [r for r in db.rows("autowriter", "knowledge_entries") if r["entry_key"].startswith("auto.")]
+    assert len(rows) == 1 and rows[0]["status"] == "draft" and rows[0]["body"]["sayable"] == "careful"
+    assert rows[0]["body"]["sources"] == [{"name": f"小红书用户说法（搜「{SEED}」，1 篇笔记）", "url": ""}]
+    assert "N1 [搜「" in llm.calls[0]["user"] and "合成热评一" in llm.calls[1]["user"]
+    # 一批里只要有事实题, 一次都没搜照样整单停
+    db2 = _db()
+    mixed = FakeSearchLLM([_topics_resp(["合成事实题"]), _search_resp([], searches=0, urls=())])
+    assert _drafter(db2, mixed).run(_job(material=MATERIAL)).error_class == "no_web_search"
+
+
+def test_only_batches_with_user_view_topics_search_post_sites():
+    resp = SimpleNamespace(content=[_block(type="text", text="{}", citations=None)],
+                           usage=SimpleNamespace(input_tokens=1, output_tokens=1, server_tool_use=None),
+                           stop_reason="end_turn")
+    client = FakeClient([resp, resp])
+    _llm_with(client).call(model="m", system="s", user="u", max_tokens=10, max_searches=2, allow_posts=True)
+    _llm_with(client).call(model="m", system="s", user="u", max_tokens=10, max_searches=2)
+    assert "blocked_domains" not in client.kwargs[0]["tools"][0]
+    assert "xiaohongshu.com" in client.kwargs[1]["tools"][0]["blocked_domains"]
+    # 定题交回 5 个题(用户视角的夹在中间): 事实题排前面先查, 那一批照样挡帖子站; 带用户视角题的那一批不挡
+    db = _db()
+    topics = {"text": json.dumps({"topics": [
+        {"title": "合成用户题一", "kind": "场景", "view": "user", "notes": ["N1"]},
+        {"title": "合成事实题一", "kind": "规则"}, {"title": "合成事实题二", "kind": "规则"},
+        {"title": "合成事实题三", "kind": "规则"}, {"title": "合成事实题四", "kind": "规则"}]}, ensure_ascii=False),
+        "searches": 0, "ok_searches": 0, "results": [], "search_errors": [], "input_tokens": 800, "output_tokens": 200,
+        "stop_reason": "end_turn", "continuations": 0}
+    llm = FakeSearchLLM([topics, _search_resp([_entry("合成事实题一")]),
+                         _search_resp([_user_entry("合成用户题一", notes=["N1"])], searches=1)])
+    out = _drafter(db, llm).run(_job(material=MATERIAL, want=10))
+    assert out.status == "done"
+    assert "allow_posts" not in llm.calls[1] and "合成事实题四" in llm.calls[1]["user"]
+    assert llm.calls[2].get("allow_posts") is True and "合成用户题一" in llm.calls[2]["user"]
+    titles = sorted(r["title"] for r in db.rows("autowriter", "knowledge_entries"))
+    assert titles == ["合成事实题一", "合成用户题一"]
+
+
+def test_a_user_view_entry_can_only_cite_notes_this_batch_was_shown():
+    """查证那一批只给了 N2: 交回来引 N1(摘要里有、但这一批没给看)不算依据。"""
+    db = _db()
+    topics = {"text": json.dumps({"topics": [{"title": "合成用户题甲", "kind": "场景", "view": "user",
+                                              "notes": ["N2"]}]}, ensure_ascii=False),
+              "searches": 0, "ok_searches": 0, "results": [], "search_errors": [], "input_tokens": 800,
+              "output_tokens": 200, "stop_reason": "end_turn", "continuations": 0}
+    llm = FakeSearchLLM([topics, _search_resp([_user_entry("合成用户题甲", notes=["N1"]),
+                                               _user_entry("合成用户题乙", notes=["N2"])], searches=0, urls=())])
+    d = _drafter(db, llm)
+    d.run(_job(material=MATERIAL, want=5))
+    rows = [r for r in db.rows("autowriter", "knowledge_entries") if r["entry_key"].startswith("auto.")]
+    assert [r["title"] for r in rows] == ["合成用户题乙"] and d.ledger.as_result()["dropped"] == 1
