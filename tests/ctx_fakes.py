@@ -51,6 +51,8 @@ class _Query:
         self.cols = "*"
         self._limit: int | None = None
         self._order: str | None = None
+        self._desc = False
+        self._range: tuple[int, int] | None = None
         self._count = None
 
     def select(self, cols="*", count=None):
@@ -97,6 +99,11 @@ class _Query:
 
     def order(self, k, desc=False):
         self._order = k
+        self._desc = bool(desc)
+        return self
+
+    def range(self, start, end):
+        self._range = (int(start), int(end))
         return self
 
     def limit(self, n):
@@ -150,7 +157,7 @@ class FakeDB:
             if self.unique_open and q.table == "project_context":
                 self._check_unique(q, rows, hit)
             if q._order:
-                hit.sort(key=lambda r: str(r.get(q._order) or ""))
+                hit.sort(key=lambda r: str(r.get(q._order) or ""), reverse=q._desc)
             if q.op == "update":
                 self.writes.append((q.schema, q.table, "update"))
                 if q._limit is not None:
@@ -160,6 +167,8 @@ class FakeDB:
                 out = copy.deepcopy(hit)
             else:
                 total = len(hit)
+                if q._range is not None:
+                    hit = hit[q._range[0]:q._range[1] + 1]
                 if q._limit is not None:
                     hit = hit[:q._limit]
                 if q.cols == "*":

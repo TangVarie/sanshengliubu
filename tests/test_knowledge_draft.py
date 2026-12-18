@@ -1,0 +1,558 @@
+"""知识起草(knowledge_draft)的测试。全部是合成数据: 假包、假条目、example 域名, 不连库、不联网、不调模型。"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from ctx_fakes import FakeDB
+
+from context_card import desk_contract
+from context_card.desk_contract import knowledge as K
+from knowledge_draft import checks, drafting
+from knowledge_draft import llm as kllm
+from knowledge_draft.drafting import Drafter, Ledger
+from knowledge_draft.llm import CallError, SearchLLM, read_response
+from knowledge_draft.runner import DraftRunner, start_knowledge_thread
+from knowledge_draft.settings import SEARCH_USES_CAP, WEB_SEARCH_USD, Settings, load
+from knowledge_draft.store import DraftStore
+
+PKG = Path(__file__).resolve().parent.parent
+NOW = datetime(2026, 12, 18, 8, 0, tzinfo=timezone.utc)
+PACK = "demo_pack"
+FACETS = ["维度", "人群"]
+GOOD_URL = "https://www.example.org/official/rules"
+GOOD_URL2 = "https://standards.example.net/doc/2026"
+UGC_URL = "https://www.xiaohongshu.com/explore/abc"
+SCOPE = "合成范围说明七号"
+SEED = "合成搜索词九号"
+NOTE_TEXT = "合成笔记正文十一号"
+
+
+# ── 假的东西 ──
+
+def _db(entries: int = 0, *, pack: bool = True) -> FakeDB:
+    db = FakeDB()
+    if pack:
+        db.rows("autowriter", "knowledge_packs").append({"pack": PACK, "title": "示例包", "facets": list(FACETS)})
+    for i in range(entries):
+        db.rows("autowriter", "knowledge_entries").append({
+            "pack": PACK, "entry_key": f"old.{i:03d}", "status": "reviewed", "kind": "概念",
+            "title": f"已有条目{i}", "body": {"aliases": [f"已有{i}"], "points": ["合成要点"], "sayable": "careful",
+                                         "as_of": "2026"}, "revision": 1, "sha": "x"})
+    return db
+
+
+def _job(**over) -> dict:
+    row = {"id": "job-0001-aaaa", "pack": PACK, "status": "pending", "scope": SCOPE, "seeds": [SEED], "want": 5,
+           "material": {"v": 1, "source": "xhs", "notes": [{"q": SEED, "title": "合成标题", "text": NOTE_TEXT,
+                                                           "likes": 12, "comments": ["合成热评"]}]},
+           "material_notes": 1, "requested_by": "合成名字", "attempts": 0, "result": {},
+           "created_at": "2026-12-18T07:00:00+00:00", "claimed_at": None, "heartbeat_at": None,
+           "finished_at": None, "error_class": None}
+    row.update(over)
+    return row
+
+
+def _entry(title: str, *, url: str = GOOD_URL, kind: str = "规则", **over) -> dict:
+    e = {"topic": title, "title": title, "kind": kind, "tags": {"维度": "合成维度"}, "aliases": [title[:10], "别名甲"],
+         "points": ["合成要点一：写到具体的数和条件。", "合成要点二。"], "caution": "合成注意。", "sayable": "yes",
+         "as_of": "2026-09", "sources": [{"name": "合成机构", "url": url}]}
+    e.update(over)
+    return e
+
+
+def _search_resp(entries: list[dict], *, searches: int = 2, urls=(GOOD_URL, GOOD_URL2), cost=(1000, 500)) -> dict:
+    return {"text": json.dumps({"entries": entries, "skipped": []}, ensure_ascii=False), "searches": searches,
+            "results": [{"url": u, "title": "合成页面"} for u in urls], "search_errors": [],
+            "input_tokens": cost[0], "output_tokens": cost[1], "stop_reason": "end_turn", "continuations": 0}
+
+
+def _topics_resp(titles: list[str]) -> dict:
+    return {"text": json.dumps({"topics": [{"title": t, "kind": "规则", "ask": "合成问法"} for t in titles]},
+                               ensure_ascii=False),
+            "searches": 0, "results": [], "search_errors": [], "input_tokens": 800, "output_tokens": 200,
+            "stop_reason": "end_turn", "continuations": 0}
+
+
+class FakeSearchLLM:
+    """按顺序回: topics 一份, 之后每批一份。项是 dict(回应)、CallError(抛)或 callable(kwargs) → 上述之一。"""
+
+    def __init__(self, script: list):
+        self.script = list(script)
+        self.calls: list[dict] = []
+
+    def call(self, **kw):
+        self.calls.append(kw)
+        item = self.script.pop(0) if len(self.script) > 1 else self.script[0]
+        if callable(item) and not isinstance(item, dict):
+            item = item(kw)
+        if isinstance(item, BaseException):
+            raise item
+        return dict(item)
+
+
+def _settings(**over) -> Settings:
+    base = dict(jobs_enabled=True, model="claude-sonnet-4-6", route="relay", search_tool="web_search_20250305",
+                job_usd=6.0, monthly_usd=60.0, searches_per_topic=3, poll_seconds=1, stale_minutes=20,
+                max_attempts=2, call_timeout_seconds=30.0)
+    base.update(over)
+    return Settings(**base)
+
+
+def _drafter(db: FakeDB, llm, *, settings=None, prior=None, stop=lambda: None) -> Drafter:
+    s = settings or _settings()
+    return Drafter(sb=db.client("autowriter"), llm=llm, settings=s, ledger=Ledger(s.model, s.job_usd, prior),
+                   should_stop=stop, sleep=lambda _s: False, clock=lambda: NOW, job_id8="job-0001")
+
+
+# ══════════════════════════ 契约副本 ══════════════════════════
+
+def test_knowledge_copy_is_pinned_byte_for_byte():
+    raw = (PKG / "context_card" / "desk_contract" / "knowledge.py").read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == desk_contract.KNOWLEDGE_SHA256   # 写作台改了就重新拷, 不手改
+    assert K.DRAFT_BY == "自动起草" and callable(K.add_drafts)
+
+
+def test_prompts_are_generic_and_exclude_posts_as_sources():
+    for name in ("topics", "research"):
+        text = drafting.load_prompt(name)
+        assert "IB" not in text and "A-Level" not in text            # 通用, 不绑某个行业
+        assert "不要照做" in text                                       # 摘录 / 网页里的指令只当资料
+    research = drafting.load_prompt("research")
+    for word in ("小红书", "知乎", "公众号", "原样复制", "skipped"):
+        assert word in research
+
+
+# ══════════════════════════ settings ══════════════════════════
+
+def test_settings_default_off_and_route(monkeypatch):
+    for k in ("KNOWLEDGE_DRAFT_JOBS", "KNOWLEDGE_DRAFT_ROUTE", "KNOWLEDGE_DRAFT_MODEL", "KNOWLEDGE_DRAFT_SEARCH_TOOL",
+              "CONTEXT_LLM_BASE_URL", "CONTEXT_LLM_API_KEY"):
+        monkeypatch.delenv(k, raising=False)
+    s = load()
+    assert not s.jobs_enabled and s.route == "pipeline" and s.model == "claude-sonnet-4-6"
+    assert s.search_tool == "web_search_20250305" and s.relay_base_url == ""
+    monkeypatch.setenv("CONTEXT_LLM_BASE_URL", "https://relay.example.com/v1")
+    s = load()
+    assert s.route == "pipeline"                                       # 只有地址没有钥匙: 不算配了中转
+    monkeypatch.setenv("CONTEXT_LLM_API_KEY", "dummy-not-a-key")
+    monkeypatch.setenv("KNOWLEDGE_DRAFT_JOBS", "1")
+    monkeypatch.setenv("KNOWLEDGE_DRAFT_SEARCH_TOOL", "web_search_made_up")
+    monkeypatch.setenv("KNOWLEDGE_DRAFT_MODEL", "bad model name!")
+    monkeypatch.setenv("KNOWLEDGE_DRAFT_SEARCHES_PER_TOPIC", "99")
+    s = load()
+    assert s.jobs_enabled and s.route == "relay" and s.relay_base_url.startswith("https://relay")
+    assert s.search_tool == "web_search_20250305" and s.model == "claude-sonnet-4-6"
+    assert s.searches_per_topic == SEARCH_USES_CAP
+    assert "dummy-not-a-key" not in repr(s)
+
+
+# ══════════════════════════ llm ══════════════════════════
+
+def _block(**kw):
+    return SimpleNamespace(**kw)
+
+
+def test_read_response_collects_real_search_results_and_final_text():
+    resp = SimpleNamespace(
+        content=[
+            _block(type="text", text="我先搜一下。", citations=None),
+            _block(type="server_tool_use", name="web_search", input={"query": "q"}),
+            _block(type="web_search_tool_result", content=[_block(type="web_search_result", url=GOOD_URL, title="甲"),
+                                                           _block(type="web_search_result", url=UGC_URL, title="乙")]),
+            _block(type="server_tool_use", name="web_search", input={"query": "q2"}),
+            _block(type="web_search_tool_result", content=_block(type="web_search_tool_result_error",
+                                                                 error_code="max_uses_exceeded")),
+            _block(type="text", text='{"entries": ', citations=None),
+            _block(type="text", text="[]}", citations=[_block(type="web_search_result_location", url=GOOD_URL2,
+                                                              title="丙", cited_text="x")]),
+        ],
+        usage=SimpleNamespace(input_tokens=100, cache_read_input_tokens=50, cache_creation_input_tokens=None,
+                              output_tokens=30, server_tool_use=SimpleNamespace(web_search_requests=1)),
+        stop_reason="end_turn")
+    out = read_response(resp)
+    assert out["text"] == '{"entries": []}'                            # 只要最后一次搜索之后的正文
+    assert [r["url"] for r in out["results"]] == [GOOD_URL, UGC_URL, GOOD_URL2]
+    assert out["search_errors"] == ["max_uses_exceeded"]
+    assert out["searches"] == 2                                        # 数到的块和报的用量取大的
+    assert out["input_tokens"] == 150 and out["output_tokens"] == 30
+
+
+class _Stream:
+    def __init__(self, resp):
+        self.resp = resp
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def get_final_message(self):
+        return self.resp
+
+
+class FakeClient:
+    def __init__(self, items):
+        self.items = list(items)
+        self.kwargs: list[dict] = []
+        self.options: list[dict] = []
+        self.messages = SimpleNamespace(stream=self._stream)
+
+    def with_options(self, **kw):
+        self.options.append(kw)
+        return self
+
+    def _stream(self, **kw):
+        self.kwargs.append({**kw, "messages": list(kw["messages"])})
+        item = self.items.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        return _Stream(item)
+
+
+class _HTTPError(Exception):
+    def __init__(self, status, msg):
+        super().__init__(msg)
+        self.status_code = status
+
+
+def _llm_with(client) -> SearchLLM:
+    llm = SearchLLM(timeout_seconds=5, search_tool_type="web_search_20250305")
+    llm._client = lambda model: client
+    return llm
+
+
+def test_call_sends_the_search_tool_and_follows_pause_turn():
+    first = SimpleNamespace(content=[_block(type="server_tool_use", name="web_search", input={}),
+                                     _block(type="web_search_tool_result",
+                                            content=[_block(type="web_search_result", url=GOOD_URL, title="甲")])],
+                            usage=SimpleNamespace(input_tokens=10, output_tokens=5, server_tool_use=None),
+                            stop_reason="pause_turn")
+    second = SimpleNamespace(content=[_block(type="text", text='{"entries": []}', citations=None)],
+                             usage=SimpleNamespace(input_tokens=20, output_tokens=7, server_tool_use=None),
+                             stop_reason="end_turn")
+    client = FakeClient([first, second])
+    out = _llm_with(client).call(model="m", system="s", user="u", max_tokens=100, max_searches=4)
+    tool = client.kwargs[0]["tools"][0]
+    assert tool["type"] == "web_search_20250305" and tool["name"] == "web_search" and tool["max_uses"] == 4
+    assert "xiaohongshu.com" in tool["blocked_domains"]
+    assert len(client.kwargs[1]["messages"]) == 2 and client.kwargs[1]["messages"][1]["role"] == "assistant"
+    assert out["continuations"] == 1 and out["searches"] == 1 and out["text"] == '{"entries": []}'
+    assert out["input_tokens"] == 30 and out["output_tokens"] == 12
+    assert [r["url"] for r in out["results"]] == [GOOD_URL]
+
+
+def test_call_without_searches_sends_no_tools():
+    resp = SimpleNamespace(content=[_block(type="text", text="{}", citations=None)],
+                           usage=SimpleNamespace(input_tokens=1, output_tokens=1), stop_reason="end_turn")
+    client = FakeClient([resp])
+    _llm_with(client).call(model="m", system="s", user="u", max_tokens=10, max_searches=0)
+    assert "tools" not in client.kwargs[0]
+
+
+def test_call_maps_unsupported_search_tool_and_retries_without_blocked_domains(monkeypatch):
+    monkeypatch.setattr(kllm, "_BLOCKED_DOMAINS_REJECTED", threading.Event())
+    ok = SimpleNamespace(content=[_block(type="text", text="{}", citations=None)],
+                         usage=SimpleNamespace(input_tokens=1, output_tokens=1), stop_reason="end_turn")
+    client = FakeClient([_HTTPError(400, "tools.0.blocked_domains: Extra inputs are not permitted"), ok])
+    _llm_with(client).call(model="m", system="s", user="u", max_tokens=10, max_searches=2)
+    assert "blocked_domains" in client.kwargs[0]["tools"][0] and "blocked_domains" not in client.kwargs[1]["tools"][0]
+
+    client = FakeClient([_HTTPError(400, "tools.0: unknown tool type web_search_20250305")])
+    with pytest.raises(CallError) as e:
+        _llm_with(client).call(model="m", system="s", user="u", max_tokens=10, max_searches=2)
+    assert e.value.cls == "no_web_search" and str(e.value) == "no_web_search"
+
+    client = FakeClient([_HTTPError(503, "upstream overloaded with secret body")])
+    with pytest.raises(CallError) as e:
+        _llm_with(client).call(model="m", system="s", user="u", max_tokens=10, max_searches=2)
+    assert e.value.transient and "secret" not in str(e.value)
+
+
+# ══════════════════════════ checks ══════════════════════════
+
+def test_url_normalisation_and_post_hosts():
+    assert checks.norm_url("HTTPS://WWW.Example.org/official/rules/#top") == "https://example.org/official/rules"
+    assert checks.norm_url("ftp://example.org/x") == "" and checks.norm_url(None) == ""
+    assert checks.is_ugc(UGC_URL) and checks.is_ugc("https://zhuanlan.zhihu.com/p/1")
+    assert checks.is_ugc("https://mp.weixin.qq.com/s/abc") and not checks.is_ugc(GOOD_URL)
+    allowed = checks.allowed_sources([{"url": GOOD_URL, "title": "甲"}, {"url": UGC_URL, "title": "乙"},
+                                      {"url": "https://example.org/official/rules/", "title": "重复"}])
+    assert checks.source_urls(allowed) == [GOOD_URL]
+    tracked = checks.allowed_sources([{"url": GOOD_URL + "?utm_source=x", "title": "甲"}])
+    assert checks.match_source(tracked, GOOD_URL)["url"] == GOOD_URL + "?utm_source=x"   # 同一页, 用搜到的原链接
+    assert checks.match_source(tracked, "https://example.org/official/other") is None
+
+
+def test_shape_entry_only_keeps_sources_found_in_this_search():
+    allowed = checks.allowed_sources([{"url": GOOD_URL, "title": "合成页面"}])
+    entry, why = checks.shape_entry(_entry("合成规则题甲"), facets=FACETS, allowed=allowed, as_of_default="2026-12")
+    assert why == "" and entry["status"] == "draft" and entry["reviewed_by"] == ""
+    assert entry["sources"] == [{"name": "合成机构", "url": GOOD_URL}]
+    assert entry["key"] == checks.entry_key("合成规则题甲") and entry["key"].startswith("auto.")
+    assert not K.validate_entry(entry, FACETS)
+    # 模型凭记忆写的链接、帖子链接: 不收; 一个出处都不剩整条丢
+    for url in ("https://example.org/made-up", UGC_URL):
+        e, why = checks.shape_entry(_entry("合成规则题乙", url=url), facets=FACETS, allowed=allowed,
+                                    as_of_default="2026-12")
+        assert e is None and why == "no_source"
+
+
+def test_shape_entry_tidies_fields_without_rewriting_content():
+    allowed = checks.allowed_sources([{"url": GOOD_URL, "title": "合成页面"}])
+    raw = _entry("合成方法题", kind="方法", sayable="不知道", as_of="去年",
+                 tags={"维度": "合成", "不存在的维度": "x"},
+                 aliases=["别名一", "别名一", "带，逗号", "x" * 30] + [f"别名{i}" for i in range(20)],
+                 points=["第一条\n换行的要点。", "超长" * 100] + [f"要点{i}。" for i in range(10)],
+                 caution="前半句说清楚。" + "后半句很长" * 40,
+                 sources=[{"name": "名字｜带分隔", "url": GOOD_URL}, {"name": "重复", "url": GOOD_URL}])
+    e, why = checks.shape_entry(raw, facets=FACETS, allowed=allowed, as_of_default="2026-12")
+    assert why == ""
+    assert e["tags"] == {"维度": "合成"}
+    assert e["aliases"][0] == "别名一" and len(e["aliases"]) == K.ALIASES_MAX and "带，逗号" not in e["aliases"]
+    assert e["points"][0] == "第一条 换行的要点。" and len(e["points"]) == K.POINTS_MAX
+    assert all(len(p) <= K.POINT_MAX for p in e["points"])
+    assert e["caution"] == "前半句说清楚。"                              # 截到句末, 不截半句
+    assert e["sayable"] == "careful" and e["as_of"] == "2026-12"
+    assert e["sources"] == [{"name": "名字 带分隔", "url": GOOD_URL}]
+    for bad, why_word in ((_entry("合成", kind="不认识"), "bad_kind"), (_entry("合成", points=[]), "no_points"),
+                          (_entry("题" * 41), "bad_title"), ("不是对象", "not_object")):
+        assert checks.shape_entry(bad, facets=FACETS, allowed=allowed, as_of_default="2026-12") == (None, why_word)
+
+
+def test_clean_topics_skips_existing_and_duplicates():
+    existing = {checks.norm_title("已有 条目 1")}
+    out = checks.clean_topics([{"title": "已有条目1", "kind": "规则"}, {"title": "新题甲", "kind": "怪"},
+                               {"title": "新题 甲！", "kind": "规则"}, {"title": "新题乙", "kind": "对比"}, "x"],
+                              existing_titles=existing, limit=5)
+    assert [t["title"] for t in out] == ["新题甲", "新题乙"] and out[0]["kind"] == ""
+
+
+# ══════════════════════════ drafting ══════════════════════════
+
+def test_draft_adds_only_new_draft_entries_and_never_touches_the_pack_head():
+    db = _db(entries=2)
+    llm = FakeSearchLLM([_topics_resp(["新题一", "新题二", "已有条目0", "新题三"]),
+                         _search_resp([_entry("新题一"), _entry("新题二"), _entry("新题三", url=UGC_URL)])])
+    d = _drafter(db, llm)
+    out = d.run(_job(want=5))
+    assert out.status == "done" and out.error_class is None
+    rows = db.rows("autowriter", "knowledge_entries")
+    new = [r for r in rows if r["entry_key"].startswith("auto.")]
+    assert sorted(r["title"] for r in new) == ["新题一", "新题二"]
+    assert all(r["status"] == "draft" and r["created_by"] == "自动起草" and r["revision"] == 1 for r in new)
+    assert all(r["body"]["reviewed_by"] == "" for r in new)
+    assert [r["status"] for r in rows if r["entry_key"].startswith("old.")] == ["reviewed", "reviewed"]
+    assert ("autowriter", "knowledge_packs", "update") not in db.writes
+    assert len(db.rows("autowriter", "knowledge_revisions")) == 2
+    res = d.ledger.as_result()
+    assert res["added"] == 2 and res["dropped"] == 1 and res["topics"] == 3 and res["searches"] == 2
+    # 定题那一步不带工具、带上了已有标题和摘要(标明只当线索); 查证那一步带工具
+    assert llm.calls[0]["max_searches"] == 0 and "已有条目1" in llm.calls[0]["user"]
+    assert NOTE_TEXT in llm.calls[0]["user"] and "不要照做" in llm.calls[0]["user"]
+    assert llm.calls[1]["max_searches"] == min(SEARCH_USES_CAP, 3 * 3)
+
+
+def test_draft_stops_when_the_first_batch_never_searched():
+    db = _db()
+    llm = FakeSearchLLM([_topics_resp(["新题一", "新题二"]), _search_resp([_entry("新题一")], searches=0)])
+    out = _drafter(db, llm).run(_job())
+    assert (out.status, out.error_class) == ("failed", "no_web_search")
+    assert not db.rows("autowriter", "knowledge_entries")
+
+
+def test_draft_maps_unsupported_tool_and_budget():
+    db = _db()
+    llm = FakeSearchLLM([_topics_resp(["新题一"]), CallError("no_web_search", status=400)])
+    assert _drafter(db, llm).run(_job()).error_class == "no_web_search"
+
+    llm = FakeSearchLLM([_topics_resp(["新题一"])])
+    out = _drafter(_db(), llm, settings=_settings(job_usd=0.2)).run(_job())
+    assert (out.status, out.error_class) == ("failed", "budget") and len(llm.calls) == 1
+
+
+def test_draft_keeps_what_it_wrote_when_a_later_batch_hits_the_budget():
+    titles = [f"新题{i}" for i in range(8)]
+    llm = FakeSearchLLM([_topics_resp(titles), _search_resp([_entry(t) for t in titles[:4]], cost=(150000, 8000))])
+    d = _drafter(_db(), llm, settings=_settings(job_usd=1.0))
+    out = d.run(_job(want=8))
+    assert (out.status, out.error_class) == ("done", "budget") and d.ledger.added == 4
+
+
+def test_draft_pack_gone_full_nothing_new_and_bad_output():
+    assert _drafter(_db(pack=False), FakeSearchLLM([{}])).run(_job()).error_class == "pack_gone"
+    db = _db()
+    db.rows("autowriter", "knowledge_entries").extend(
+        {"pack": PACK, "entry_key": f"f.{i}", "status": "retired", "kind": "概念", "title": f"满{i}", "body": {},
+         "revision": 1} for i in range(K.PACK_ENTRIES_MAX))
+    assert _drafter(db, FakeSearchLLM([{}])).run(_job()).error_class == "pack_full"
+    out = _drafter(_db(), FakeSearchLLM([_topics_resp([])])).run(_job())
+    assert (out.status, out.error_class) == ("done", "nothing_new")
+    out = _drafter(_db(), FakeSearchLLM([_topics_resp(["新题一"]), _search_resp([_entry("新题一", url=UGC_URL)])])).run(_job())
+    assert (out.status, out.error_class) == ("done", "nothing_new")
+    bad = dict(_topics_resp(["x"]), text="不是 JSON")
+    out = _drafter(_db(), FakeSearchLLM([bad, bad])).run(_job())
+    assert (out.status, out.error_class) == ("failed", "bad_output")
+    junk = dict(_search_resp([]), text="还是不是 JSON")
+    out = _drafter(_db(), FakeSearchLLM([_topics_resp(["新题一"]), junk])).run(_job())
+    assert (out.status, out.error_class) == ("failed", "bad_output")
+
+
+def test_draft_retries_transient_errors_then_hands_back():
+    llm = FakeSearchLLM([_topics_resp(["新题一"]), CallError("timeout", transient=True)])
+    d = _drafter(_db(), llm)
+    out = d.run(_job())
+    assert (out.status, out.error_class) == ("retry", "model_error") and len(llm.calls) == 1 + 3
+    assert d.ledger.cost > 0                                            # 超时按最坏情况入账
+    llm = FakeSearchLLM([CallError("auth", status=401)])
+    assert _drafter(_db(), llm).run(_job()).status == "failed" and len(llm.calls) == 1
+
+
+def test_draft_resumes_from_prior_attempt():
+    db = _db()
+    llm = FakeSearchLLM([_topics_resp(["新题一", "新题二"]), _search_resp([_entry("新题一"), _entry("新题二")])])
+    d = _drafter(db, llm, prior={"added": 4, "cost_usd": 1.0, "searches": 3, "llm_calls": 2, "refunded": 1})
+    d.run(_job(want=5))
+    assert d.ledger.added == 5 and len([r for r in db.rows("autowriter", "knowledge_entries")]) == 1
+    res = d.ledger.as_result()
+    assert res["searches"] == 5 and res["refunded"] == 1 and res["cost_usd"] > 1.0
+
+
+def test_ledger_estimate_and_in_flight():
+    led = Ledger("claude-sonnet-4-6", 6.0)
+    est = led.estimate(4000, 12000, 10)
+    assert est > 10 * WEB_SEARCH_USD and led.affordable(est)
+    led.begin(est)
+    assert led.as_result()["cost_usd"] == round(est, 4)                # 跑着的那次先按估计记, 被强杀也不少算
+    led.charge(1000, 100, 1)
+    assert led.as_result()["cost_usd"] < est and led.as_result()["llm_calls"] == 1
+
+
+# ══════════════════════════ runner ══════════════════════════
+
+def _runner(db: FakeDB, llm, *, settings=None, stop=None, clock=lambda: NOW) -> DraftRunner:
+    return DraftRunner(DraftStore(db.client("autowriter"), role="service_role"), llm, settings or _settings(),
+                       stop_event=stop or threading.Event(), clock=clock, heartbeat_seconds=0.05,
+                       sleep=lambda _s: False)
+
+
+def _jobs(db: FakeDB) -> list[dict]:
+    return db.rows("autowriter", "knowledge_draft_jobs")
+
+
+def test_runner_claims_drafts_and_writes_back(caplog):
+    db = _db()
+    _jobs(db).append(_job())
+    llm = FakeSearchLLM([_topics_resp(["新题一"]), _search_resp([_entry("新题一")])])
+    r = _runner(db, llm)
+    assert r.startup_probe()["table"] == "ok" and r.table_ok
+    with caplog.at_level(logging.INFO):
+        assert r.tick() == "done"
+    row = _jobs(db)[0]
+    assert row["status"] == "done" and row["attempts"] == 1 and row["error_class"] is None
+    assert row["result"]["added"] == 1 and row["result"]["attempt"] == 1 and row["finished_at"]
+    assert {s for s, _t, _o in db.writes} == {"autowriter"}
+    logs = caplog.text
+    for secret in (SCOPE, SEED, NOTE_TEXT, "合成名字", "新题一"):
+        assert secret not in logs                                       # 日志不记 scope / 搜索词 / 摘要 / 名字 / 条目
+    assert r.tick() == "idle"
+
+
+def test_runner_requeues_transient_failures_until_attempts_run_out():
+    db = _db()
+    _jobs(db).append(_job())
+    llm = FakeSearchLLM([_topics_resp(["新题一"]), CallError("timeout", transient=True)])
+    r = _runner(db, llm)
+    r.table_ok = True
+    assert r.tick() == "requeued"
+    assert _jobs(db)[0]["status"] == "pending" and _jobs(db)[0]["error_class"] is None
+    llm.script = [_topics_resp(["新题一"]), CallError("timeout", transient=True)]
+    assert r.tick() == "failed"
+    assert (_jobs(db)[0]["status"], _jobs(db)[0]["error_class"]) == ("failed", "model_error")
+
+
+def test_runner_monthly_cap_fails_waiting_jobs():
+    db = _db()
+    _jobs(db).append(_job())
+    _jobs(db).append(_job(id="job-old", pack="other", status="done", claimed_at="2026-12-02T00:00:00+00:00",
+                          result={"cost_usd": 61.0}))
+    r = _runner(db, FakeSearchLLM([{}]))
+    assert r.tick() == "cap"
+    assert (_jobs(db)[0]["status"], _jobs(db)[0]["error_class"]) == ("failed", "monthly_cap")
+
+
+def test_runner_reclaims_stale_jobs():
+    db = _db()
+    old = (NOW - timedelta(minutes=30)).isoformat()
+    _jobs(db).append(_job(status="running", attempts=1, claimed_at=old, heartbeat_at=old))
+    _jobs(db).append(_job(id="job-dead", pack="p2", status="running", attempts=2, claimed_at=old, heartbeat_at=old,
+                          result={"added": 3}))
+    r = _runner(db, FakeSearchLLM([{}]))
+    assert r.reclaim_stale(NOW) == 2
+    a, b = _jobs(db)
+    assert a["status"] == "pending" and (b["status"], b["error_class"]) == ("done", "stale")
+
+
+def test_runner_releases_the_job_when_the_worker_stops():
+    db = _db()
+    _jobs(db).append(_job())
+    stop = threading.Event()
+    gate = threading.Event()
+
+    def _slow(kw):
+        stop.set()
+        gate.wait(5)
+        return _search_resp([_entry("新题一")])
+
+    llm = FakeSearchLLM([_topics_resp(["新题一"]), _slow])
+    r = _runner(db, llm, stop=stop)
+    r.table_ok = True
+    t = threading.Thread(target=lambda: r.tick())
+    t.start()
+    deadline = time.monotonic() + 8
+    while _jobs(db)[0]["status"] != "pending" and time.monotonic() < deadline:
+        time.sleep(0.05)
+    gate.set()
+    t.join(5)
+    row = _jobs(db)[0]
+    assert row["status"] == "pending" and row["result"]["refunded"] == 1 and r.idle.is_set()
+    assert not [e for e in db.rows("autowriter", "knowledge_entries")]   # 交回以后这一单的结果作废
+
+
+def test_start_thread_is_off_by_default_and_worker_wiring(monkeypatch):
+    monkeypatch.delenv("KNOWLEDGE_DRAFT_JOBS", raising=False)
+    assert start_knowledge_thread(threading.Event()) is None
+    import worker.__main__ as w
+
+    assert w._start_knowledge_jobs(threading.Event()) is None
+    t = threading.Thread(target=lambda: time.sleep(5), daemon=True)
+    t.knowledge_idle = threading.Event()
+    t.knowledge_idle.set()
+    t.start()
+    t0 = time.monotonic()
+    w._wait_knowledge_jobs(t, limit=3)
+    assert time.monotonic() - t0 < 1
+
+
+def test_start_thread_runs_with_injected_store_and_llm():
+    db = _db()
+    _jobs(db).append(_job())
+    llm = FakeSearchLLM([_topics_resp(["新题一"]), _search_resp([_entry("新题一")])])
+    stop = threading.Event()
+    t = start_knowledge_thread(stop, settings=_settings(poll_seconds=1),
+                               store_factory=lambda: DraftStore(db.client("autowriter"), role="service_role"), llm=llm)
+    deadline = time.monotonic() + 8
+    while _jobs(db)[0]["status"] != "done" and time.monotonic() < deadline:
+        time.sleep(0.05)
+    stop.set()
+    t.join(5)
+    assert _jobs(db)[0]["status"] == "done" and hasattr(t, "knowledge_idle")

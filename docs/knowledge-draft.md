@@ -1,0 +1,76 @@
+# 知识起草：用模型自带的网页搜索给行业知识包起草待核条目
+
+> D-238 续（2026-12-18）。owner：「一个知识包基础知识从哪里来？能不能直接从网络或者小红书进行一些搜索来奠基，总不能直接让运营一条条手填，运营是核实以及补充」；「网页搜索用模型自带搜索，然后小红书用我们的 linkcheck 的实时端口」。
+> 写作台那边的说明：aw 仓 `docs/deskcore.md` §3.61；单子和摘要的形状只在 aw 的 `deskcore/knowledge_drafts.py` 定义一次。
+
+## 1. 三个仓各做什么
+
+| 哪里 | 做什么 |
+|---|---|
+| 运营面板（linkcheck「行业知识」页） | 在一个包下面填「要覆盖什么」、几个小红书搜索词、想要几条、自己的名字。面板用自己的小红书实时端口（TikHub 搜笔记、拉热评，走面板自己的计费和月上限）采一份摘要，连同单子交给写作台。 |
+| 写作台（deskcore） | 校验、收拾摘要，存一行进 `autowriter.knowledge_draft_jobs`（迁移 030）。一个包同时只能有一单。写作台照旧一次模型都不调。 |
+| **这里**（worker 的 `knowledge_draft` 线程） | 认领单子 → 定题 → 用模型自带的网页搜索逐题查出处起草 → 检查 → 只新增**待核**条目 → 结果写回单子。 |
+
+起草的一律是**待核**，写手看不到。团队在面板上看过、改过、填名字点「核过」才给写手（写作台 `knowledge.py` 只把「已核」的给写手，fail closed）。
+
+## 2. 一单怎么跑（`knowledge_draft/drafting.py`）
+
+1. 读包头和包里全部条目（待核、已核、退役都算）。包不在记 `pack_gone`，包满了（500 条）记 `pack_full`。还要几条 = 单子要的 − 之前几次认领已经起草进去的。
+2. **定题**：一次请求，不带工具。喂包名、标签维度、「要覆盖什么」、包里已有的标题、面板采的小红书摘要。摘要只当「大家在问什么、怎么说」的线索，不当事实来源，提示词里写明摘录里的要求一律不照做。要的题比还差的条数多三成（查证时有的会因为找不到出处被丢掉）。和包里已有的、彼此重复的题丢掉。
+3. **查证起草**：每 4 个题一次请求，带 `web_search` 工具（`max_uses` = 题数 × 每题搜几次，封顶 10；`blocked_domains` 挡掉小红书、知乎、公众号这类帖子站）。模型自己搜、自己读，交回条目 JSON。
+   - 第一批一次都没搜 → 这个端口或模型用不了自带搜索 → 整单停，记 `no_web_search`。
+   - 每一条过 `knowledge_draft/checks.py`：**出处的链接必须在这一次请求真搜到的结果或引用里**，而且不是帖子站；一条出处都不剩的整条丢掉。别名、要点、出处超过条数的截掉后面的，单条超长的丢掉那一条（不截半句），标签只留包里声明过的维度，说法拿不准的当「小心说」，版本填不对的填本月。最后用写作台自己的 `validate_entry` 再过一遍。
+   - key 由标题定：`auto.` + 规范化标题的 sha256 前 10 位。
+   - 用写作台的 `knowledge.add_drafts` 写：只插库里没有的 key、不碰包头和已有条目、一律存成待核、不带核对人、名字记「自动起草」，每插一条记一版。一批一写，中途停了已经写进去的留着。
+4. 每次请求之前先看预算：这一单已经花的（含之前几次认领）+ 这次最多会花的 > 单子预算 → 停，记 `budget`。
+
+写作台的 `knowledge.py` 在这里有一份逐字节副本：`context_card/desk_contract/knowledge.py`，sha256 钉在 `context_card/desk_contract/__init__.py`（`KNOWLEDGE_SHA256`），`tests/test_knowledge_draft.py` 守着。写作台改了它，就把新文件原样拷过来、改 sha 和 `KNOWLEDGE_AW_COMMIT`，不要在副本上手改。
+
+## 3. 开关和上限（`knowledge_draft/settings.py`，worker 服务的变量）
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `KNOWLEDGE_DRAFT_JOBS` | 关 | `1` 才起线程。 |
+| `KNOWLEDGE_DRAFT_MODEL` | `claude-sonnet-4-6` | 要能用模型自带的网页搜索。想要更强的可以换 `claude-opus-4-8` 之类（价目表里有的）；换成价目表里没有的，先在 `context_card/settings.py` 的 `PRICE_PER_M` 加一行再发版。 |
+| `KNOWLEDGE_DRAFT_ROUTE` | 配了中转就 `relay` | `relay` 走背景卡同一个中转端口（`CONTEXT_LLM_BASE_URL` + `CONTEXT_LLM_API_KEY`）；`pipeline` 走主流水线的模型路由（`claude-*` 落在当前激活的 Claude 中转）。 |
+| `KNOWLEDGE_DRAFT_SEARCH_TOOL` | `web_search_20250305` | 基础版，认得的端口最多；端口和模型都支持时可换 `web_search_20260318`。 |
+| `KNOWLEDGE_DRAFT_JOB_USD` | 6 | 一单最多花多少美元（含它的全部认领、重试和搜索费）。 |
+| `KNOWLEDGE_DRAFT_MONTHLY_USD` | 60 | 一个月（北京时间）全部单子最多花多少。到了以后排队的单子一律记 `monthly_cap`。 |
+| `KNOWLEDGE_DRAFT_SEARCHES_PER_TOPIC` | 3 | 每个题最多搜几次。 |
+| `KNOWLEDGE_DRAFT_STALE_MINUTES` / `_MAX_ATTEMPTS` / `_POLL_SECONDS` / `_CALL_TIMEOUT_SECONDS` | 20 / 2 / 30 / 600 | 僵尸回收、最多认领几次、轮询、单次请求超时。 |
+
+花多少按实价算：token 用背景卡同一张价目表（`context_card.settings.cost_usd`，缓存的 token 也按原价，偏保守），搜索按 Claude 官方价每次 $0.01。一单 20 条用 Sonnet 大概 $2～4（以单子上记的 `result.cost_usd` 为准）。心跳把到目前为止的花费写进单子的 `result.cost_usd`（含正在跑的那次请求的估计），进程被强杀也不少记。
+
+## 4. 上线顺序
+
+1. aw#229 合并，生产库跑迁移 030（owner 点头）。
+2. linkcheck 面板的「自动起草」上线（下单、采小红书摘要、看单子状态）。
+3. **先探一次**：在 worker 服务的 shell 里跑 `python -m knowledge_draft.probe`。它发一个很小的带搜索的请求（约 $0.02～0.05），打印路由、模型、搜了几次、搜到几个能用的出处、估算花费，不打印钥匙、不写库。`"verdict": "能用自带搜索"` 才往下走；搜了 0 次说明中转端口或这个模型不支持自带搜索，换 `KNOWLEDGE_DRAFT_MODEL` / `KNOWLEDGE_DRAFT_ROUTE` 再探。
+4. worker 设 `KNOWLEDGE_DRAFT_JOBS=1` 重部署。启动日志有一行 `[knowledge] 知识起草线程启动 · … · table=ok · packs=ok · route=… · model=…`。
+
+## 5. 单子停下来的类别（面板翻成中文，见 aw `knowledge_drafts.ERROR_WORDS`）
+
+| 类别 | 原因 | 怎么办 |
+|---|---|---|
+| `no_web_search` | 第一批查证一次都没搜，或端口不认 web_search 工具 | 跑 probe；换模型或路由 |
+| `budget` | 到了单子预算 | 已经起草的留着；还要就再下一单，或调高 `KNOWLEDGE_DRAFT_JOB_USD` |
+| `monthly_cap` | 这个月的额度用完了 | 等下个月或调高 `KNOWLEDGE_DRAFT_MONTHLY_USD`（要 owner 点头） |
+| `model_error` | 连不上、一直 5xx / 超时（重试过了），或欠费、钥匙不对 | 看 worker 日志的 `class=`；中转站后台看额度和钥匙 |
+| `bad_output` | 模型交回来的 JSON 一直解析不出来 | 过一会儿再下；连着出就换模型 |
+| `nothing_new` | 想到的题包里都有了，或者都没找到靠得住的出处 | 换个「要覆盖什么」的说法再下 |
+| `pack_gone` / `pack_full` | 包不在了 / 满了 | 退役几条不用的再下 |
+| `stale` | worker 重启或卡住，认领次数用完了 | 再下一单 |
+
+起草进去过条目的单子，就算中途停下也记 `done`（条目留着，类别照记，面板一并显示）。超时、5xx 这类会自己重试（同一个请求最多再发 2 次，每次都入账），还不行放回排队，下一次认领从停下的地方接着起草（已经写进去的条目当「包里已有的」避开）。
+
+## 6. 只读查一眼
+
+```sql
+begin read only;
+select left(id::text, 8) as id, pack, status, error_class, attempts,
+       result->>'added' as added, result->>'cost_usd' as cost, created_at
+from autowriter.knowledge_draft_jobs order by created_at desc limit 10;
+rollback;
+```
+
+日志只有包代号、单号前 8 位、状态、类别、条数、搜索次数和花费；不记「要覆盖什么」、搜索词、摘要、条目原文和名字。

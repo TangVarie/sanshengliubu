@@ -6,6 +6,14 @@
 
 **别整个删 `pipeline/`**：背景卡和 worker 还在用里面几样——`pipeline/config.py`（档位常量、价目表、品类词表 `JUDGE_TV_CATEGORIES`、`VERSION`、`RUN_STALE_SECONDS`）、`pipeline/agents/__init__.py`（`init_api_config`；没配中转时的路由 `get_client_for_model` / `_model_vendor`。它在模块顶层 `import streamlit`，所以 requirements 里的 streamlit、为它钉的 starlette 也还得装）、`pipeline/agents/kimi_client.py`（`_extract_json`）、`pipeline/llm_retry.py`（`_is_transient`）、`pipeline/logger_utils.py`（`mask_secrets`、日志脱敏），以及 `db/supabase_client.py`、`utils/secrets_compat.py`（worker 的库客户端、取密钥）。另外 worker 主循环本身还是老流水线的队列：每一轮都调 `_try_dispatch_one`，它在 try 外面 import `pipeline/orchestrator.py`，连带把整套老流水线（agents、各阶段）都 import 进来——只留上面这些文件，主循环第一轮就 ImportError，main 崩掉，背景卡线程跟着停。`init_api_config` 在 MOONSHOT / DEEPSEEK 钥匙一个都没配（也没有 Vertex、claude_relay_presets）时会抛，main 现在只记一条 warning 照常起背景卡线程。要清理的顺序：先把 worker 的老队列主循环（`_try_dispatch_one`、`_requeue_zombies`）和 `init_api_config` 调用拆掉或关掉，再把上面这些挪进 `context_card/`（现有 `_extract_json` 的测试在 `tests/test_failure_recovery.py`，一起迁），最后给 worker 单独一份 requirements——放在 1.0 之后。
 
+## 12-18 新增：知识起草线程（默认关）
+
+worker 里多了第二条认领线程 `knowledge_draft`（`KNOWLEDGE_DRAFT_JOBS=1` 才起，和背景卡线程、老主循环都互不相干）：认领写作台 `autowriter.knowledge_draft_jobs`（aw 迁移 030）里运营在面板上下的单子，先用面板采的小红书摘要定题，再用**模型自带的网页搜索**逐题查权威出处，给行业知识包起草**待核**条目（经写作台自己的 `knowledge.add_drafts`，只新增、不改已有的、不碰包头）。出处必须是那一次真搜到的链接，帖子站不算。运营在面板上核过才给写手。说明、变量、上线顺序和失败类别见 `docs/knowledge-draft.md`。
+
+- 上线前先在 worker 的 shell 里跑一次 `python -m knowledge_draft.probe`，确认中转端口能用模型自带的搜索（搜了 0 次就别开）。
+- 写作台 `deskcore/knowledge.py` 的逐字节副本在 `context_card/desk_contract/knowledge.py`，sha 钉在同目录 `__init__.py`；写作台改了就原样拷过来改 sha，别手改。
+- 预算：一单 `KNOWLEDGE_DRAFT_JOB_USD`（默认 6 美元）、一个月 `KNOWLEDGE_DRAFT_MONTHLY_USD`（默认 60 美元）。急停：把 `KNOWLEDGE_DRAFT_JOBS` 去掉重部署（排队的单子留着，开回来接着做）。
+
 ## 线上跑着什么
 
 - Railway 一个 worker 服务：老工具的主循环（空转）+ 背景卡线程（`CONTEXT_JOBS=1` 才起）。**合到 main 就自动部署**。
