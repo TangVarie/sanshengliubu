@@ -13,6 +13,11 @@
                                autowriter.project_context);默认不起。它和
                                上面的 run 槽位互不相干,其余开关见
                                context_card/settings.py 与 docs/context-card.md。
+  KNOWLEDGE_DRAFT_JOBS         1=另起一条「知识起草」认领线程(写作台的
+                               autowriter.knowledge_draft_jobs: 用模型自带的
+                               网页搜索给行业知识包起草待核条目);默认不起。
+                               同样不占 run 槽位,其余开关见
+                               knowledge_draft/settings.py 与 docs/knowledge-draft.md。
   另需 SUPABASE_URL / SUPABASE_KEY(service_role)。背景卡的模型走中转端口
   (CONTEXT_LLM_BASE_URL + CONTEXT_LLM_API_KEY, 12-14 起生产就是这样), 用不到
   MOONSHOT_API_KEY / DEEPSEEK_API_KEY —— 那两个只有停用的老流水线要(都不配时
@@ -232,6 +237,35 @@ def _wait_context_jobs(thread: threading.Thread | None, limit: float = CONTEXT_S
         logger.warning("[worker] 背景卡线程 %ss 内没交回手上的行,留给僵尸回收", limit)
 
 
+# 知识起草线程同理(它的心跳线程也在停机信号后约 3 秒内把手上的单子交回排队)。
+KNOWLEDGE_STOP_WAIT_SECONDS = 20
+
+
+def _start_knowledge_jobs(stop_event: threading.Event, **kwargs) -> threading.Thread | None:
+    """按 KNOWLEDGE_DRAFT_JOBS 起知识起草线程;没开或起失败都返回 None,绝不让 worker 起不来。"""
+    try:
+        from knowledge_draft.runner import start_knowledge_thread
+
+        return start_knowledge_thread(stop_event, **kwargs)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[worker] 知识起草线程没起来(%s),流水线照常", type(e).__name__)
+        return None
+
+
+def _wait_knowledge_jobs(thread: threading.Thread | None, limit: float = KNOWLEDGE_STOP_WAIT_SECONDS) -> None:
+    """停机时等知识起草线程把手上认领的单子交回排队(这次认领退还)或者线程退出,最多 limit 秒。"""
+    if thread is None:
+        return
+    idle = getattr(thread, "knowledge_idle", None)
+    deadline = time.monotonic() + max(0.0, limit)
+    while thread.is_alive() and not _FORCE_EXIT.is_set() and time.monotonic() < deadline:
+        if idle is not None and idle.is_set():
+            return
+        thread.join(timeout=0.2)
+    if thread.is_alive() and not (idle is not None and idle.is_set()):
+        logger.warning("[worker] 知识起草线程 %ss 内没交回手上的单子,留给僵尸回收", limit)
+
+
 def main() -> None:
     logging.basicConfig(
         level=logging.INFO,
@@ -271,6 +305,8 @@ def main() -> None:
     # 项目背景卡认领线程:独立于 run 槽位,默认关(CONTEXT_JOBS=1 才起)。
     # 它自己出错只会让自己退出,不影响下面的流水线主循环。停机时要等它交回手上的行,所以留着句柄。
     context_thread = _start_context_jobs(_STOP)
+    # 知识起草认领线程:同样独立、默认关(KNOWLEDGE_DRAFT_JOBS=1 才起)。
+    knowledge_thread = _start_knowledge_jobs(_STOP)
 
     active: list[dict] = []
     last_zombie_scan = 0.0
@@ -305,6 +341,7 @@ def main() -> None:
                 a["thread"].join(timeout=2)
             active = [a for a in active if a["thread"].is_alive()]
     _wait_context_jobs(context_thread)
+    _wait_knowledge_jobs(knowledge_thread)
     logger.info("[worker] 退出")
 
 

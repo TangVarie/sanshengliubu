@@ -12,11 +12,19 @@ sha256 = ``CONTEXT_SHA256``(tests/test_context_card.py 钉着, 改一个字节�
 
 写作台改 context.py(validate / render / HEADER / _sections)时: 把新的 context.py 原样拷过来, 改 ``AW_COMMIT`` 和
 ``CONTEXT_SHA256``, 跑 tests/test_context_card.py。不要在这里手改 context.py。
+
+``knowledge.py`` 同理: 写作台 ``deskcore/knowledge.py``(行业知识库, D-238)在 ``KNOWLEDGE_AW_COMMIT`` 时的逐字节副本,
+sha256 = ``KNOWLEDGE_SHA256``(tests/test_knowledge_draft.py 钉着)。知识起草(knowledge_draft)用它的
+``read_pack`` / ``read_entries`` / ``validate_entry`` / ``add_drafts`` —— 写作台不收的条目这边也不交, 写库也走写作台自己的那一份
+(只新增待核、不碰包头和已有条目)。它只 import 同目录的 ``context``(借控制字符和元指令两道检查)。
 """
 
 from context_card.desk_contract import context
 
 AW_COMMIT = "40c9bf6"
 CONTEXT_SHA256 = "ce0c4484280ec0b4cc9d8fdd135813f16bf874b58991117b71875be6aa77acad"
+# aw#229 的提交(还没合并; 合并后换成合并进 claude/xhs-content-workstation-BSEuH 的那个提交, 字节不变 sha 不用改)
+KNOWLEDGE_AW_COMMIT = "e06c635"
+KNOWLEDGE_SHA256 = "8cdb292e14afe24e05473f6d3f2eee863b76b2ddc9a27cd7de9abde7ef7ed219"
 
-__all__ = ["context", "AW_COMMIT", "CONTEXT_SHA256"]
+__all__ = ["context", "AW_COMMIT", "CONTEXT_SHA256", "KNOWLEDGE_AW_COMMIT", "KNOWLEDGE_SHA256"]
