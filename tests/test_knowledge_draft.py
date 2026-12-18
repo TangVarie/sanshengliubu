@@ -21,7 +21,17 @@ from knowledge_draft import llm as kllm
 from knowledge_draft.drafting import Drafter, Ledger
 from knowledge_draft.llm import CallError, SearchLLM, read_response
 from knowledge_draft.runner import DraftRunner, start_knowledge_thread
-from knowledge_draft.settings import SEARCH_USES_CAP, WEB_SEARCH_USD, Settings, load
+from knowledge_draft.settings import (
+    DEFAULT_MODEL,
+    PRICE_PER_M,
+    RELAY_PRICE_MULTIPLIER,
+    SEARCH_USES_CAP,
+    WEB_SEARCH_USD,
+    Settings,
+    load,
+)
+from knowledge_draft.settings import cost_usd as kd_cost
+from knowledge_draft.settings import is_priced as kd_priced
 from knowledge_draft.store import DraftStore
 
 PKG = Path(__file__).resolve().parent.parent
@@ -71,14 +81,14 @@ def _entry(title: str, *, url: str = GOOD_URL, kind: str = "规则", **over) -> 
 
 def _search_resp(entries: list[dict], *, searches: int = 2, urls=(GOOD_URL, GOOD_URL2), cost=(1000, 500)) -> dict:
     return {"text": json.dumps({"entries": entries, "skipped": []}, ensure_ascii=False), "searches": searches,
-            "results": [{"url": u, "title": "合成页面"} for u in urls], "search_errors": [],
+            "ok_searches": searches, "results": [{"url": u, "title": "合成页面"} for u in urls], "search_errors": [],
             "input_tokens": cost[0], "output_tokens": cost[1], "stop_reason": "end_turn", "continuations": 0}
 
 
 def _topics_resp(titles: list[str]) -> dict:
     return {"text": json.dumps({"topics": [{"title": t, "kind": "规则", "ask": "合成问法"} for t in titles]},
                                ensure_ascii=False),
-            "searches": 0, "results": [], "search_errors": [], "input_tokens": 800, "output_tokens": 200,
+            "searches": 0, "ok_searches": 0, "results": [], "search_errors": [], "input_tokens": 800, "output_tokens": 200,
             "stop_reason": "end_turn", "continuations": 0}
 
 
@@ -107,10 +117,10 @@ def _settings(**over) -> Settings:
     return Settings(**base)
 
 
-def _drafter(db: FakeDB, llm, *, settings=None, prior=None, stop=lambda: None) -> Drafter:
+def _drafter(db: FakeDB, llm, *, settings=None, prior=None, stop=lambda: None, persist=None) -> Drafter:
     s = settings or _settings()
     return Drafter(sb=db.client("autowriter"), llm=llm, settings=s, ledger=Ledger(s.model, s.job_usd, prior),
-                   should_stop=stop, sleep=lambda _s: False, clock=lambda: NOW, job_id8="job-0001")
+                   should_stop=stop, sleep=lambda _s: False, clock=lambda: NOW, job_id8="job-0001", persist=persist)
 
 
 # ══════════════════════════ 契约副本 ══════════════════════════
@@ -138,7 +148,7 @@ def test_settings_default_off_and_route(monkeypatch):
               "CONTEXT_LLM_BASE_URL", "CONTEXT_LLM_API_KEY"):
         monkeypatch.delenv(k, raising=False)
     s = load()
-    assert not s.jobs_enabled and s.route == "pipeline" and s.model == "claude-sonnet-4-6"
+    assert not s.jobs_enabled and s.route == "pipeline" and s.model == DEFAULT_MODEL and s.job_usd == 10.0
     assert s.search_tool == "web_search_20250305" and s.relay_base_url == ""
     monkeypatch.setenv("CONTEXT_LLM_BASE_URL", "https://relay.example.com/v1")
     s = load()
@@ -150,7 +160,7 @@ def test_settings_default_off_and_route(monkeypatch):
     monkeypatch.setenv("KNOWLEDGE_DRAFT_SEARCHES_PER_TOPIC", "99")
     s = load()
     assert s.jobs_enabled and s.route == "relay" and s.relay_base_url.startswith("https://relay")
-    assert s.search_tool == "web_search_20250305" and s.model == "claude-sonnet-4-6"
+    assert s.search_tool == "web_search_20250305" and s.model == DEFAULT_MODEL
     assert s.searches_per_topic == SEARCH_USES_CAP
     assert "dummy-not-a-key" not in repr(s)
 
@@ -376,14 +386,14 @@ def test_draft_maps_unsupported_tool_and_budget():
     assert _drafter(db, llm).run(_job()).error_class == "no_web_search"
 
     llm = FakeSearchLLM([_topics_resp(["新题一"])])
-    out = _drafter(_db(), llm, settings=_settings(job_usd=0.2)).run(_job())
+    out = _drafter(_db(), llm, settings=_settings(job_usd=0.5)).run(_job())     # 定题付得起, 查证那一批付不起
     assert (out.status, out.error_class) == ("failed", "budget") and len(llm.calls) == 1
 
 
 def test_draft_keeps_what_it_wrote_when_a_later_batch_hits_the_budget():
     titles = [f"新题{i}" for i in range(8)]
-    llm = FakeSearchLLM([_topics_resp(titles), _search_resp([_entry(t) for t in titles[:4]], cost=(150000, 8000))])
-    d = _drafter(_db(), llm, settings=_settings(job_usd=1.0))
+    llm = FakeSearchLLM([_topics_resp(titles), _search_resp([_entry(t) for t in titles[:4]], cost=(400000, 8000))])
+    d = _drafter(_db(), llm, settings=_settings(job_usd=2.0))
     out = d.run(_job(want=8))
     assert (out.status, out.error_class) == ("done", "budget") and d.ledger.added == 4
 
@@ -556,3 +566,167 @@ def test_start_thread_runs_with_injected_store_and_llm():
     stop.set()
     t.join(5)
     assert _jobs(db)[0]["status"] == "done" and hasattr(t, "knowledge_idle")
+
+
+# ══════════════════════════ 12-18 复审补(出处比对、续写预算、预留先落库、搜索出错)══════════════════════════
+
+def test_page_match_keeps_the_params_that_pick_the_page():
+    allowed = checks.allowed_sources([{"url": "https://example.org/view?id=1", "title": "甲"},
+                                      {"url": "https://example.org/list?b=2&a=1&utm_source=x&spm=9", "title": "乙"}])
+    assert checks.match_source(allowed, "https://example.org/view?id=2") is None        # 另一页, 不能冒充出处
+    assert checks.match_source(allowed, "https://example.org/view?id=1&utm_medium=y")["url"] == \
+        "https://example.org/view?id=1"                                                # 只差追踪参数: 同一页
+    assert checks.match_source(allowed, "https://www.example.org/list/?a=1&b=2")["url"].endswith("spm=9")
+    assert checks.match_source(allowed, "https://example.org/list?a=1") is None         # 少了决定是哪一页的参数
+    assert checks.match_source(allowed, "https://example.org/view") is None
+
+
+def _resp(blocks, *, tokens=(50, 9), stop="end_turn"):
+    return SimpleNamespace(content=list(blocks), stop_reason=stop,
+                           usage=SimpleNamespace(input_tokens=tokens[0], output_tokens=tokens[1], server_tool_use=None))
+
+
+def _searched(url=GOOD_URL):
+    return [_block(type="server_tool_use", name="web_search", input={}),
+            _block(type="web_search_tool_result", content=[_block(type="web_search_result", url=url, title="甲")])]
+
+
+def _search_error(code):
+    return [_block(type="server_tool_use", name="web_search", input={}),
+            _block(type="web_search_tool_result", content=_block(type="web_search_tool_result_error", error_code=code))]
+
+
+def _text(t='{"entries": []}'):
+    return _block(type="text", text=t, citations=None)
+
+
+def test_call_asks_before_each_continuation_and_stops_when_told():
+    seen: list[dict] = []
+    client = FakeClient([_resp(_searched(), tokens=(1000, 50), stop="pause_turn"),
+                         _resp(_searched(), tokens=(3000, 80), stop="pause_turn"),
+                         _resp([_text()])])
+    out = _llm_with(client).call(model="m", system="s", user="u", max_tokens=100, max_searches=4,
+                                 keep_going=lambda used: seen.append(dict(used)) or len(seen) < 2)
+    assert len(client.kwargs) == 2 and out["cut_short"] and out["continuations"] == 1   # 第二次没让续, 就不再发
+    assert seen[0] == {"input_tokens": 1000, "output_tokens": 50, "searches": 1, "prefix_tokens": 1050}
+    assert seen[1]["input_tokens"] == 4000 and seen[1]["prefix_tokens"] == 3080
+    assert out["input_tokens"] == 4000 and out["ok_searches"] == 2
+
+
+def test_call_treats_search_service_errors_as_transient_not_as_found_nothing():
+    client = FakeClient([_resp(_search_error("unavailable") + _search_error("too_many_requests") + [_text()])])
+    with pytest.raises(CallError) as e:
+        _llm_with(client).call(model="m", system="s", user="u", max_tokens=100, max_searches=4)
+    assert e.value.cls == "search_unavailable" and e.value.transient
+    assert e.value.partial == {"input_tokens": 50, "output_tokens": 9, "searches": 2}      # 回来的照实入账
+
+    client = FakeClient([_resp(_search_error("unavailable") + _searched() + [_text()])])   # 有一次搜成了: 照常交回
+    out = _llm_with(client).call(model="m", system="s", user="u", max_tokens=100, max_searches=4)
+    assert out["ok_searches"] == 1 and out["searches"] == 2 and out["search_errors"] == ["unavailable"]
+
+    client = FakeClient([_resp(_search_error("invalid_input") + [_text()])])              # 搜法的错: 不抛
+    out = _llm_with(client).call(model="m", system="s", user="u", max_tokens=100, max_searches=4)
+    assert out["ok_searches"] == 0 and out["search_errors"] == ["invalid_input"]
+
+
+def test_ledger_hold_reserves_only_what_fits():
+    led = Ledger("claude-sonnet-4-6", 1.0)
+    assert led.hold(0.2, 0.5) and led.as_result()["cost_usd"] == 0.7
+    assert not led.hold(0.3, 0.8) and led.as_result()["cost_usd"] == 0.3              # 付不起: 只记已经回来的
+
+
+def test_draft_charges_what_came_back_and_stops_continuing_at_the_budget():
+    def research(kw):
+        go = kw["keep_going"]({"input_tokens": 300000, "output_tokens": 20000, "searches": 4,
+                               "prefix_tokens": 320000})
+        return dict(_search_resp([_entry("新题一")], searches=4, cost=(300000, 20000)), cut_short=not go,
+                    stop_reason="pause_turn")
+    llm = FakeSearchLLM([_topics_resp(["新题一"]), research])
+    d = _drafter(_db(), llm, settings=_settings(job_usd=2.5))     # 已回来的 ~1.24 + 下一段 ~1.63 > 2.5
+    out = d.run(_job())
+    assert (out.status, out.error_class) == ("failed", "budget") and len(llm.calls) == 2
+    assert d.ledger.added == 0 and d.ledger.cost > 1.0 and d.ledger.in_flight == 0      # 半截的不用, 花的照记
+
+    llm = FakeSearchLLM([_topics_resp(["新题一"]), research])                            # 付得起就续, 照常起草
+    d = _drafter(_db(), llm, settings=_settings(job_usd=6.0))
+    assert d.run(_job()).status == "done" and d.ledger.added == 1
+
+
+def test_draft_writes_the_reservation_before_each_paid_request():
+    writes: list[float] = []
+    holder: dict = {}
+
+    def research(kw):
+        assert writes[-1] > 0.5                                                         # 发之前库里已经记着预留
+        kw["keep_going"]({"input_tokens": 1000, "output_tokens": 100, "searches": 1, "prefix_tokens": 1100})
+        return _search_resp([_entry("新题一")])
+
+    def persist():
+        writes.append(holder["d"].ledger.as_result()["cost_usd"])
+        return True
+
+    llm = FakeSearchLLM([_topics_resp(["新题一"]), research])
+    holder["d"] = d = _drafter(_db(), llm, persist=persist)
+    assert d.run(_job()).status == "done"
+    assert len(writes) == 3 and writes[0] > 0 and writes[2] > writes[1]                  # 定题、查证、续写各写一次
+
+    llm = FakeSearchLLM([_topics_resp(["新题一"])])
+    assert _drafter(_db(), llm, persist=lambda: False).run(_job()).status == "lost" and not llm.calls
+
+    def down():
+        raise ConnectionError("store down")
+    d = _drafter(_db(), llm, persist=down)
+    out = d.run(_job())
+    assert (out.status, out.error_class) == ("retry", "internal") and not llm.calls       # 写不进库就不发
+    assert d.ledger.as_result()["cost_usd"] == 0
+
+
+def test_draft_does_not_finish_as_nothing_new_when_the_search_service_is_down():
+    topics = _resp([_text(json.dumps({"topics": [{"title": f"新题{i}", "kind": "规则", "ask": "合成问法"}
+                                                  for i in range(8)]}, ensure_ascii=False))])
+    down = _resp(_search_error("unavailable") * 3 + [_text()])
+    client = FakeClient([topics, down, down, down])
+    d = _drafter(_db(), _llm_with(client))
+    out = d.run(_job(want=8))
+    assert (out.status, out.error_class) == ("retry", "model_error") and out.notes == {"call_class": "search_unavailable"}
+    assert len(client.kwargs) == 4 and d.ledger.added == 0 and d.ledger.cost > 0          # 重试两次后交回排队
+
+
+def test_draft_first_batch_with_only_search_mistakes_is_not_no_web_search():
+    bad = dict(_search_resp([_entry("新题一")]), ok_searches=0, results=[], search_errors=["invalid_input"] * 2)
+    out = _drafter(_db(), FakeSearchLLM([_topics_resp(["新题一"]), bad])).run(_job())
+    assert (out.status, out.error_class) == ("done", "nothing_new")      # 这一批没有出处、条目全丢; 不当成端口不支持
+
+
+def test_runner_persists_the_reservation_before_the_request():
+    db = _db()
+    _jobs(db).append(_job())
+    seen: list[float] = []
+
+    def research(kw):
+        seen.append(float((_jobs(db)[0].get("result") or {}).get("cost_usd") or 0))
+        return _search_resp([_entry("新题一")])
+
+    r = _runner(db, FakeSearchLLM([_topics_resp(["新题一"]), research]))
+    r.heartbeat_seconds = 3600                                           # 心跳不跳, 只看起草线程自己写的
+    r.startup_probe()
+    assert r.tick() == "done"
+    assert seen and seen[0] > 0.5
+
+
+def test_default_model_is_priced_from_the_desk_library_and_a_full_job_fits_the_default_budget():
+    assert kd_priced(DEFAULT_MODEL) and DEFAULT_MODEL in PRICE_PER_M and RELAY_PRICE_MULTIPLIER >= 1
+    p_in, p_out = PRICE_PER_M[DEFAULT_MODEL]
+    assert kd_cost(DEFAULT_MODEL, 1_000_000, 1_000_000) == pytest.approx(p_in + p_out)
+    assert kd_cost("kimi-k2.6", 1_000_000, 0) == pytest.approx(0.95)    # 模型库以外的照背景卡的表
+
+    titles = [f"合成题{i:02d}" for i in range(26)]
+
+    def research(kw):
+        return _search_resp([_entry(t) for t in titles if t in kw["user"]], searches=8, cost=(150000, 9000))
+
+    s = _settings(model=DEFAULT_MODEL, job_usd=Settings().job_usd)
+    d = _drafter(_db(), FakeSearchLLM([_topics_resp(titles), research]), settings=s)
+    out = d.run(_job(want=20))
+    assert (out.status, out.error_class) == ("done", None) and d.ledger.added == 20
+    assert d.ledger.cost < s.job_usd

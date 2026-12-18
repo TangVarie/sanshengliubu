@@ -23,8 +23,8 @@ from context_card.desk_contract import context
 
 AW_COMMIT = "40c9bf6"
 CONTEXT_SHA256 = "ce0c4484280ec0b4cc9d8fdd135813f16bf874b58991117b71875be6aa77acad"
-# aw#229 的提交(还没合并; 合并后换成合并进 claude/xhs-content-workstation-BSEuH 的那个提交, 字节不变 sha 不用改)
-KNOWLEDGE_AW_COMMIT = "e06c635"
+# aw#229 合并进 claude/xhs-content-workstation-BSEuH 的提交(12-18)
+KNOWLEDGE_AW_COMMIT = "403c52b"
 KNOWLEDGE_SHA256 = "8cdb292e14afe24e05473f6d3f2eee863b76b2ddc9a27cd7de9abde7ef7ed219"
 
 __all__ = ["context", "AW_COMMIT", "CONTEXT_SHA256", "KNOWLEDGE_AW_COMMIT", "KNOWLEDGE_SHA256"]

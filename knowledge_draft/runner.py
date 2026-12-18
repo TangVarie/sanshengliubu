@@ -29,10 +29,9 @@ from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from context_card.settings import is_priced
 from context_card.store import month_start_iso
 from knowledge_draft.drafting import Drafter, Ledger, Outcome, material_size
-from knowledge_draft.settings import Settings, load
+from knowledge_draft.settings import Settings, is_priced, load
 from knowledge_draft.store import DraftStore
 
 logger = logging.getLogger("knowledge_draft")
@@ -62,15 +61,28 @@ def _int(v: Any) -> int:
         return 0
 
 
+class _ResultWriter:
+    """带令牌把这一单的账(snapshot())写进行里。心跳线程和起草线程(每次发付费请求之前)都走它, 一把锁串起来:
+    快照在锁里取、在锁里写, 后写的一定是更新的账, 不会被一份先取后写的旧快照盖掉。回 False = 认领已经不是这个令牌。"""
+
+    def __init__(self, store: DraftStore, row_id: str, token: str, snapshot: Callable[[], dict]):
+        self.store, self.row_id, self.token, self.snapshot = store, row_id, token, snapshot
+        self._lock = threading.Lock()
+
+    def __call__(self) -> bool:
+        with self._lock:
+            return self.store.heartbeat(self.row_id, self.token, result=self.snapshot())
+
+
 class _Heartbeat:
-    """每 interval 秒带令牌跳一次(顺带写 snapshot() 给的 result); 跳不上 = 认领被收回(lost)。
+    """每 interval 秒跳一次(beat(): 带令牌写心跳和当前的账); 跳不上 = 认领被收回(lost)。
     stop_event 置位时等 grace 秒, 这一单还没写回就调 on_stop() 把行交回去, released 记交回的状态。"""
 
-    def __init__(self, store: DraftStore, row_id: str, token: str, interval: float, *,
+    def __init__(self, beat: Callable[[], bool], interval: float, *,
                  stop_event: threading.Event, on_stop: Callable[[], str | None],
-                 snapshot: Callable[[], dict], grace: float = STOP_GRACE_SECONDS):
-        self.store, self.row_id, self.token, self.interval = store, row_id, token, interval
-        self.stop_event, self.on_stop, self.snapshot, self.grace = stop_event, on_stop, snapshot, grace
+                 grace: float = STOP_GRACE_SECONDS):
+        self.beat, self.interval = beat, interval
+        self.stop_event, self.on_stop, self.grace = stop_event, on_stop, grace
         self.lost = threading.Event()
         self.released: str | None = None
         self._stop = threading.Event()
@@ -92,7 +104,7 @@ class _Heartbeat:
                 continue
             last = time.monotonic()
             try:
-                if not self.store.heartbeat(self.row_id, self.token, result=self.snapshot()):
+                if not self.beat():
                     self.lost.set()
                     return
             except Exception as exc:  # noqa: BLE001 — 网络抖一下不算丢单, 下轮再跳
@@ -138,7 +150,7 @@ class DraftRunner:
         )
         if not is_priced(s.model):
             logger.warning("[knowledge] 模型 %s 不在价目表里, 按最贵的价算, 单子多半很快以 budget 停下; "
-                           "先在 context_card/settings.py 的 PRICE_PER_M 加价再发版", s.model)
+                           "先在 knowledge_draft/settings.py 的 PRICE_PER_M 加价再发版", s.model)
         if state.get("key_role") not in ("service_role", "secret"):
             logger.warning("[knowledge] SUPABASE_KEY 不是 service_role(%s): autowriter 表开着 RLS 且无 policy, "
                            "认领会读不到行", state.get("key_role"))
@@ -239,8 +251,8 @@ class DraftRunner:
         logger.info("[knowledge] job=%s pack=%s 开始起草 attempt=%d want=%s notes=%d prior_added=%d prior_cost=%.4f",
                     _id8(row_id), row.get("pack"), attempts, row.get("want"), material_size(row.get("material")),
                     ledger.added, ledger.cost)
-        hb = _Heartbeat(self.store, row_id, token, self.heartbeat_seconds, stop_event=self.stop_event,
-                        snapshot=ledger.as_result,
+        writer = _ResultWriter(self.store, row_id, token, ledger.as_result)
+        hb = _Heartbeat(writer, self.heartbeat_seconds, stop_event=self.stop_event,
                         on_stop=lambda: self._release_on_stop(row, token, ledger.as_result(extra_refund=1)))
         with hb:
             def _should_stop() -> str | None:
@@ -250,7 +262,8 @@ class DraftRunner:
                     return "stopping"
                 return None
             drafter = Drafter(sb=self.store.aw, llm=self.llm, settings=self.settings, ledger=ledger,
-                              should_stop=_should_stop, sleep=self.sleep, clock=self.clock, job_id8=_id8(row_id))
+                              should_stop=_should_stop, sleep=self.sleep, clock=self.clock, job_id8=_id8(row_id),
+                              persist=writer)
             try:
                 outcome = drafter.run(row)
             except Exception as exc:  # noqa: BLE001 — 只记类别, 不记异常正文

@@ -16,10 +16,15 @@ pipeline.agents.get_client_for_model)、异常归类(classify, 欠费 / 鉴权 /
 
 这里把**这一次请求里真搜到的链接**(搜索结果 + 引用)收成 ``results`` 交出去: checks 只认出处在这个集合里的条目,
 模型凭记忆写的链接一条都不收。``stop_reason == "pause_turn"`` 是服务端循环跑到上限先停一下, 把它交回去的内容原样
-接在对话后面再发一次, 最多 ``MAX_CONTINUATIONS`` 次。
+接在对话后面再发一次, 最多 ``MAX_CONTINUATIONS`` 次; 每续一次之前先问调用方 ``keep_going``(drafting 在那里按已经
+回来的用量 + 下一次的估计查单子预算、把预留写进库), 不行就不续, 回应带 ``cut_short``。
 
-用量: token 照 context_card.llm._input_tokens(没命中缓存 + 读缓存 + 写缓存, 一律按原价, 偏保守); 搜索次数取
-``usage.server_tool_use.web_search_requests`` 和数到的 server_tool_use 块里大的那个。
+搜索出错(``web_search_tool_result`` 里是错误对象)不算搜到: ``ok_searches`` 只数真回了结果的那几次。整次请求一次都没
+搜成、而且出的是服务那边暂时的错(``unavailable`` / ``too_many_requests``), 抛 ``search_unavailable``(transient, 交给
+drafting 过一会儿重试), 不把「搜索服务挂了」当成「搜了但没找到」。
+
+用量: token 照 context_card.llm._input_tokens(没命中缓存 + 读缓存 + 写缓存, 一律按原价, 偏保守); 搜索次数(记账用)取
+``usage.server_tool_use.web_search_requests`` 和数到的 server_tool_use 块里大的那个(出错的也算, 偏保守)。
 
 异常只抛 CallError, 它的 message 只有类别码(厂商的报错正文可能回显请求内容, 不进日志、不进库)。端点不认 web_search
 工具(400 且报错提到 tool / web_search)归 ``no_web_search``; 只是不认 blocked_domains 的, 本进程以后不再带这个字段,
@@ -30,6 +35,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from collections.abc import Callable
 from typing import Any
 
 from context_card.llm import classify, relay_root
@@ -47,8 +53,10 @@ BLOCKED_DOMAINS = (
 )
 _BLOCKED_DOMAINS_REJECTED = threading.Event()
 
-CALL_CLASSES = ("no_web_search", "balance", "auth", "not_configured", "timeout", "bad_request", "content_filter",
-                "vendor_error")
+CALL_CLASSES = ("no_web_search", "search_unavailable", "balance", "auth", "not_configured", "timeout", "bad_request",
+                "content_filter", "vendor_error")
+# 搜索服务那边暂时的错(过一会儿可能就好)。别的(invalid_input / query_too_long / max_uses_exceeded)是这次搜法的事。
+TRANSIENT_SEARCH_ERRORS = frozenset({"unavailable", "too_many_requests"})
 
 
 class CallError(RuntimeError):
@@ -111,12 +119,12 @@ def _count(obj: Any, name: str) -> int:
 
 
 def read_response(resp: Any) -> dict:
-    """一段回应里的: 正文(最后一次搜索结果之后的 text 块; 没搜就是全部 text 块)、搜到的链接、搜索次数、搜索出错的类别、
-    token。纯函数, 测试直接喂 dict。"""
+    """一段回应里的: 正文(最后一次搜索结果之后的 text 块; 没搜就是全部 text 块)、搜到的链接、搜索次数(记账用, 出错的
+    也算)、真回了结果的搜索次数(ok_searches)、搜索出错的类别、token。纯函数, 测试直接喂 dict。"""
     blocks = list(_attr(resp, "content", None) or [])
     results: list[dict] = []
     errors: list[str] = []
-    uses = 0
+    uses = ok = 0
     last_tool = -1
     for i, b in enumerate(blocks):
         kind = _attr(b, "type")
@@ -127,6 +135,7 @@ def read_response(resp: Any) -> dict:
             last_tool = i
             content = _attr(b, "content")
             if isinstance(content, list):
+                ok += 1
                 for r in content:
                     url = _attr(r, "url")
                     if isinstance(url, str) and url:
@@ -149,6 +158,7 @@ def read_response(resp: Any) -> dict:
         "results": results,
         "search_errors": errors,
         "searches": max(uses, reported),
+        "ok_searches": ok,
         # 输入 = 没命中缓存 + 读缓存 + 写缓存, 一律按原价(同 context_card.llm._input_tokens, 偏保守)
         "input_tokens": sum(_count(usage, k) for k in ("input_tokens", "cache_read_input_tokens",
                                                        "cache_creation_input_tokens")),
@@ -193,16 +203,21 @@ class SearchLLM:
         with_options = getattr(client, "with_options", None)
         return with_options(max_retries=0) if callable(with_options) else client
 
-    def call(self, *, model: str, system: str, user: str, max_tokens: int, max_searches: int = 0) -> dict:
-        """返回 {"text", "results", "searches", "search_errors", "input_tokens", "output_tokens", "stop_reason",
-        "continuations"}; 失败抛 CallError。max_searches=0: 不带工具。"""
+    def call(self, *, model: str, system: str, user: str, max_tokens: int, max_searches: int = 0,
+             keep_going: Callable[[dict], bool] | None = None) -> dict:
+        """返回 {"text", "results", "searches", "ok_searches", "search_errors", "input_tokens", "output_tokens",
+        "stop_reason", "continuations", "cut_short"}; 失败抛 CallError。max_searches=0: 不带工具。
+
+        keep_going(用量): 每次暂停续写之前问一句, 回 False 就不续(cut_short=True, 正文是半截的, 调用方别用)。用量是
+        已经回来的那几段的 input_tokens / output_tokens / searches 累计, 外加 prefix_tokens: 续写时要整段重发的对话
+        大约多少 token(上一段的输入 + 输出, 偏大)。"""
         try:
             client = self._client(model)
         except Exception:  # noqa: BLE001 — 没配 key / 路由不通
             raise CallError("not_configured") from None
         messages: list[dict] = [{"role": "user", "content": user}]
-        total = {"input_tokens": 0, "output_tokens": 0, "searches": 0, "results": [], "search_errors": [],
-                 "continuations": 0}
+        total = {"input_tokens": 0, "output_tokens": 0, "searches": 0, "ok_searches": 0, "results": [],
+                 "search_errors": [], "continuations": 0, "cut_short": False}
 
         def _request():
             kwargs: dict[str, Any] = {"model": model, "max_tokens": int(max_tokens), "system": system,
@@ -235,14 +250,24 @@ class SearchLLM:
                 err = classify(exc)
                 raise CallError(err.cls, transient=err.transient, status=err.status, partial=partial) from None
             part = read_response(resp)
-            for k in ("input_tokens", "output_tokens", "searches"):
+            for k in ("input_tokens", "output_tokens", "searches", "ok_searches"):
                 total[k] += part[k]
             total["results"] += part["results"]
             total["search_errors"] += part["search_errors"]
             if part["stop_reason"] != "pause_turn" or turn == MAX_CONTINUATIONS:
                 break
+            if keep_going is not None:
+                used = {k: total[k] for k in ("input_tokens", "output_tokens", "searches")}
+                used["prefix_tokens"] = part["input_tokens"] + part["output_tokens"]
+                if not keep_going(used):
+                    total["cut_short"] = True
+                    break
             total["continuations"] += 1
             messages = messages + [{"role": "assistant", "content": part["content"]}]
+        if (max_searches > 0 and not total["ok_searches"]
+                and any(code in TRANSIENT_SEARCH_ERRORS for code in total["search_errors"])):
+            partial = {k: total[k] for k in ("input_tokens", "output_tokens", "searches")}
+            raise CallError("search_unavailable", transient=True, partial=partial)
         total["text"] = part.get("text", "")
         total["stop_reason"] = part.get("stop_reason", "")
         return total
