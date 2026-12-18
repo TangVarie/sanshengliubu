@@ -45,7 +45,8 @@ logger = logging.getLogger("knowledge_draft.llm")
 
 MAX_CONTINUATIONS = 3
 _DEADLINE_SLACK_SECONDS = 60.0
-# 搜索时不要的站: 帖子和问答(它们是「大家在问什么」的来源, 不是出处)。checks.UGC_HOSTS 是同一张表的事后检查。
+# 查事实时不要的站: 帖子和问答(不是事实的出处)。checks.UGC_HOSTS 是同一张表的事后检查。有用户视角题的那一批
+# (``allow_posts=True``)不挡: 用户视角的条目可以拿真搜到的帖子、问答页当出处(事实条目照样不认, checks 管)。
 BLOCKED_DOMAINS = (
     "xiaohongshu.com", "xhslink.com", "zhihu.com", "weibo.com", "douyin.com", "bilibili.com", "douban.com",
     "tieba.baidu.com", "zhidao.baidu.com", "baijiahao.baidu.com", "kuaishou.com", "toutiao.com", "mp.weixin.qq.com",
@@ -72,9 +73,9 @@ class CallError(RuntimeError):
         self.partial = dict(partial or {})
 
 
-def search_tool(tool_type: str, max_uses: int) -> dict:
+def search_tool(tool_type: str, max_uses: int, *, allow_posts: bool = False) -> dict:
     tool: dict[str, Any] = {"type": tool_type, "name": "web_search", "max_uses": max(1, int(max_uses))}
-    if not _BLOCKED_DOMAINS_REJECTED.is_set():
+    if not allow_posts and not _BLOCKED_DOMAINS_REJECTED.is_set():
         tool["blocked_domains"] = list(BLOCKED_DOMAINS)
     return tool
 
@@ -204,13 +205,13 @@ class SearchLLM:
         return with_options(max_retries=0) if callable(with_options) else client
 
     def call(self, *, model: str, system: str, user: str, max_tokens: int, max_searches: int = 0,
-             keep_going: Callable[[dict], bool] | None = None) -> dict:
+             keep_going: Callable[[dict], bool] | None = None, allow_posts: bool = False) -> dict:
         """返回 {"text", "results", "searches", "ok_searches", "search_errors", "input_tokens", "output_tokens",
         "stop_reason", "continuations", "cut_short"}; 失败抛 CallError。max_searches=0: 不带工具。
 
         keep_going(用量): 每次暂停续写之前问一句, 回 False 就不续(cut_short=True, 正文是半截的, 调用方别用)。用量是
         已经回来的那几段的 input_tokens / output_tokens / searches 累计, 外加 prefix_tokens: 续写时要整段重发的对话
-        大约多少 token(上一段的输入 + 输出, 偏大)。"""
+        大约多少 token(上一段的输入 + 输出, 偏大)。allow_posts: 搜索不挡帖子、问答站(有用户视角题的那一批)。"""
         try:
             client = self._client(model)
         except Exception:  # noqa: BLE001 — 没配 key / 路由不通
@@ -223,7 +224,7 @@ class SearchLLM:
             kwargs: dict[str, Any] = {"model": model, "max_tokens": int(max_tokens), "system": system,
                                       "messages": messages, "timeout": self.timeout}
             if max_searches > 0:
-                kwargs["tools"] = [search_tool(self.search_tool_type, max_searches)]
+                kwargs["tools"] = [search_tool(self.search_tool_type, max_searches, allow_posts=allow_posts)]
             stream = getattr(client.messages, "stream", None)
             if callable(stream):
                 with stream(**kwargs) as s:
