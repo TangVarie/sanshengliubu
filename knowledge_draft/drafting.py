@@ -28,7 +28,6 @@ from pathlib import Path
 from typing import Any
 
 from context_card.desk_contract import knowledge as K
-from context_card.settings import cost_usd
 from knowledge_draft import checks
 from knowledge_draft.llm import CallError
 from knowledge_draft.settings import (
@@ -39,6 +38,7 @@ from knowledge_draft.settings import (
     TOPICS_MAX_TOKENS,
     WEB_SEARCH_USD,
     Settings,
+    cost_usd,
 )
 
 logger = logging.getLogger("knowledge_draft")
@@ -87,6 +87,9 @@ class Ledger:
             tokens_in *= 2
         return cost_usd(self.model, tokens_in, int(max_tokens)) + int(max_searches) * WEB_SEARCH_USD
 
+    def price(self, input_tokens: float, output_tokens: float, searches: float = 0) -> float:
+        return cost_usd(self.model, input_tokens, output_tokens) + int(searches) * WEB_SEARCH_USD
+
     def affordable(self, est: float) -> bool:
         with self._lock:
             return self.cost + est <= self.cap
@@ -94,6 +97,16 @@ class Ledger:
     def begin(self, est: float) -> None:
         with self._lock:
             self.in_flight = float(est)
+
+    def hold(self, spent: float, est: float) -> bool:
+        """这次请求(连同它的暂停续写)要再发一段之前: 已经花的 + 这次已经回来的 spent + 下一段的估计 est 不超单子预算,
+        才把 spent + est 记成「正在跑的」并回 True; 超了只记 spent、回 False。"""
+        with self._lock:
+            if self.cost + spent + est > self.cap:
+                self.in_flight = float(spent)
+                return False
+            self.in_flight = float(spent) + float(est)
+            return True
 
     def charge(self, input_tokens: int, output_tokens: int, searches: int) -> None:
         with self._lock:
@@ -217,9 +230,14 @@ def _parse(text: str) -> dict | None:
 
 
 class Drafter:
+    """persist(): 把账(含正在跑的那次的预留)带认领令牌写进行里, 回 False = 认领已经不是这个令牌了。每次发付费请求
+    (含暂停续写)之前先写: 进程在请求中途被强杀, 库里也已经记着这笔, 僵尸回收以后从这个数往上记, 躲不过单子预算和
+    月度上限。写不进去(网络)就不发, 交回去过一会儿再来。"""
+
     def __init__(self, *, sb: Any, llm: Any, settings: Settings, ledger: Ledger,
                  should_stop: Callable[[], str | None], sleep: Callable[[float], bool],
-                 clock: Callable[[], datetime] | None = None, job_id8: str = ""):
+                 clock: Callable[[], datetime] | None = None, job_id8: str = "",
+                 persist: Callable[[], bool] | None = None):
         self.sb = sb
         self.llm = llm
         self.settings = settings
@@ -228,6 +246,21 @@ class Drafter:
         self.sleep = sleep
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.job_id8 = job_id8
+        self.persist = persist
+
+    def _hold(self, spent: float, est: float) -> str:
+        """发一段之前: 付得起才预留, 预留先写进库再发。回 "" = 可以发; "budget" / "lost" / "store" = 不发。"""
+        if not self.ledger.hold(spent, est):
+            return "budget"
+        if self.persist is None:
+            return ""
+        try:
+            ok = self.persist()
+        except Exception as exc:  # noqa: BLE001 — 写不进库: 不发
+            logger.warning("[knowledge] job=%s 预留写不进库(%s), 这次不发请求", self.job_id8, type(exc).__name__)
+            self.ledger.hold(spent, 0.0)
+            return "store"
+        return "" if ok else "lost"
 
     # ── 一次请求(带重试、记账)──
     def _call(self, *, system: str, user: str, max_tokens: int, max_searches: int) -> dict | Outcome:
@@ -236,12 +269,26 @@ class Drafter:
             stop = self.should_stop()
             if stop:
                 return Outcome("lost" if stop == "lost_claim" else "stopping")
-            if not self.ledger.affordable(est):
-                return Outcome("failed", "budget")
-            self.ledger.begin(est)
+            held = self._hold(0.0, est)
+            if held:
+                return self._not_sent(held)
+            cut: list[str] = []
+
+            def keep_going(used: dict, cut: list[str] = cut) -> bool:
+                """暂停续写之前: 回来的那几段照实算, 下一段按「整段对话重发一遍 + 一次新请求的估计」预留。"""
+                if self.should_stop():
+                    cut.append("stop")
+                    return False
+                spent = self.ledger.price(used["input_tokens"], used["output_tokens"], used["searches"])
+                why = self._hold(spent, est + self.ledger.price(used["prefix_tokens"], 0))
+                if why:
+                    cut.append(why)
+                    return False
+                return True
+
             try:
                 resp = self.llm.call(model=self.settings.model, system=system, user=user,
-                                     max_tokens=max_tokens, max_searches=max_searches)
+                                     max_tokens=max_tokens, max_searches=max_searches, keep_going=keep_going)
             except CallError as err:
                 self.ledger.charge_failed(err, est)
                 logger.warning("[knowledge] job=%s 模型请求失败 class=%s transient=%s try=%d",
@@ -259,8 +306,21 @@ class Drafter:
             stop = self.should_stop()
             if stop:        # 请求跑着的时候停机 / 认领被收回: 单子可能已经交回去了, 这次的结果不写(花费照记)
                 return Outcome("lost" if stop == "lost_claim" else "stopping")
+            if resp.get("cut_short"):   # 续写到一半停了: 正文是半截的, 不用(花费照记)
+                logger.warning("[knowledge] job=%s 暂停续写没再续(%s)", self.job_id8, cut[0] if cut else "?")
+                return self._not_sent(cut[0] if cut else "budget")
             return resp
         return Outcome("retry", "model_error")      # pragma: no cover — 循环里总会 return
+
+    @staticmethod
+    def _not_sent(why: str) -> Outcome:
+        if why == "lost":
+            return Outcome("lost")
+        if why == "store":
+            return Outcome("retry", "internal")
+        if why == "stop":
+            return Outcome("stopping")
+        return Outcome("failed", "budget")
 
     # ── 一单 ──
     def run(self, job: dict) -> Outcome:
@@ -315,12 +375,17 @@ class Drafter:
             if isinstance(resp, Outcome):
                 stopped = resp
                 break
-            if not resp.get("searches") and not searched_any:
+            usable = _num(resp.get("ok_searches"))
+            errors = list(resp.get("search_errors") or [])
+            if not usable and not errors and not searched_any:
                 logger.warning("[knowledge] job=%s 第一批查证一次都没搜(端口可能不支持模型自带的网页搜索), 整单停",
                                self.job_id8)
                 stopped = Outcome("failed", "no_web_search")
                 break
-            searched_any = searched_any or bool(resp.get("searches"))
+            if not usable and errors:      # 暂时的错 llm 已经抛 search_unavailable 了; 这里是搜法的错, 这批没有出处
+                logger.warning("[knowledge] job=%s 第 %d 批的搜索全出错(%s), 这一批没有能用的出处", self.job_id8,
+                               i // BATCH_TOPICS + 1, ",".join(sorted(set(errors)))[:120])
+            searched_any = searched_any or bool(usable)
             data = _parse(resp.get("text", ""))
             if data is None:
                 bad_batches += 1
@@ -348,8 +413,8 @@ class Drafter:
                 {"added": 0, "existing": 0, "invalid": 0, "over_cap": 0}
             self.ledger.add(added=tally["added"], existing=tally["existing"] + dup, invalid=tally["invalid"],
                             over_cap=tally["over_cap"], dropped=dropped)
-            logger.info("[knowledge] job=%s 第 %d 批 searches=%s results=%d added=%d existing=%d invalid=%d "
-                        "dropped=%d(%s)", self.job_id8, i // BATCH_TOPICS + 1, resp.get("searches"),
+            logger.info("[knowledge] job=%s 第 %d 批 searches=%s ok=%s results=%d added=%d existing=%d invalid=%d "
+                        "dropped=%d(%s)", self.job_id8, i // BATCH_TOPICS + 1, resp.get("searches"), usable,
                         len(checks.source_urls(allowed)), tally["added"], tally["existing"] + dup, tally["invalid"], dropped,
                         ",".join(f"{k}:{v}" for k, v in sorted(why_dropped.items())) or "-")
             if tally["over_cap"]:

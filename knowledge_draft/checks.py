@@ -21,7 +21,7 @@ import hashlib
 import re
 import unicodedata
 from datetime import datetime, timezone
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from context_card.desk_contract import context as _ctx
 from context_card.desk_contract import knowledge as K
@@ -35,6 +35,14 @@ UGC_HOSTS = (
     "quora.com", "tiktok.com", "youtube.com", "youtu.be", "facebook.com", "instagram.com", "x.com", "twitter.com",
     "medium.com", "pinterest.com",
 )
+# 只用来追踪来源、不决定是哪一页的查询参数(比同一个页面时去掉)。认不出的参数一律留着: 留错了只是对不上、这条出处
+# 丢掉; 去错了会把 ?id=1 和 ?id=2 当成同一页, 让没搜到的那一页冒充出处。
+TRACKING_PARAMS = frozenset({
+    "spm", "from", "source", "src", "ref", "ref_src", "ref_url", "referrer", "fbclid", "gclid", "gclsrc", "dclid",
+    "msclkid", "yclid", "igshid", "wbraid", "gbraid", "mc_cid", "mc_eid", "mkt_tok", "_ga", "_gl", "scene",
+    "isappinstalled", "sharer_sharetime", "sharer_shareid", "bd_vid", "hmsr", "hmpl", "hmcu", "hmkw", "hmci",
+})
+TRACKING_PREFIXES = ("utm_", "xsec_", "share_", "pk_", "mtm_", "_hs", "hsa_", "vero_")
 _SAYABLE = {"yes": "yes", "careful": "careful", "直接说": "yes", "小心说": "careful"}
 _SEP = re.compile(r"[、,，;；]")
 _SRC_SEP = re.compile(r"[｜|]")
@@ -87,13 +95,23 @@ def is_ugc(raw) -> bool:
     return bool(host) and any(host == h or host.endswith("." + h) for h in UGC_HOSTS)
 
 
+def _is_tracking(name: str) -> bool:
+    low = name.lower()
+    return low in TRACKING_PARAMS or low.startswith(TRACKING_PREFIXES)
+
+
 def _page_key(norm: str) -> str:
-    """同一个页面(去掉 ?查询串): 模型抄链接时常把 utm 之类的参数丢掉。"""
-    return "page:" + norm.split("?", 1)[0] if norm else ""
+    """同一个页面: 去掉追踪参数(模型抄链接时常把 utm 之类的丢掉, 也会多抄几个), 其余参数排好序留着
+    (?id=1 和 ?id=2 是两页)。"""
+    if not norm:
+        return ""
+    base, _, query = norm.partition("?")
+    kept = sorted((k, v) for k, v in parse_qsl(query, keep_blank_values=True) if not _is_tracking(k))
+    return "page:" + base + ("?" + urlencode(kept) if kept else "")
 
 
 def allowed_sources(results: list[dict]) -> dict[str, dict]:
-    """一次请求搜到的链接 → {规范化链接: {"url", "title"}}, 另按页面(去掉查询串)各记一份。帖子站的不收。"""
+    """一次请求搜到的链接 → {规范化链接: {"url", "title"}}, 另按页面(去掉追踪参数)各记一份。帖子站的不收。"""
     out: dict[str, dict] = {}
     for r in results or []:
         url = r.get("url") if isinstance(r, dict) else None
@@ -112,7 +130,8 @@ def source_urls(allowed: dict[str, dict]) -> list[str]:
 
 
 def match_source(allowed: dict[str, dict], url) -> dict | None:
-    """模型写的链接对得上这次搜到的哪一个: 先比整条, 再比同一个页面。对上了回搜索结果里的那一条(用它的原链接)。"""
+    """模型写的链接对得上这次搜到的哪一个: 先比整条, 再比同一个页面(只去掉追踪参数, 决定是哪一页的参数要对得上)。
+    对上了回搜索结果里的那一条(用它的原链接)。"""
     key = norm_url(url)
     if not key:
         return None

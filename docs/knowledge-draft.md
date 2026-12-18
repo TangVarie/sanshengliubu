@@ -22,7 +22,10 @@
    - 每一条过 `knowledge_draft/checks.py`：**出处的链接必须在这一次请求真搜到的结果或引用里**，而且不是帖子站；一条出处都不剩的整条丢掉。别名、要点、出处超过条数的截掉后面的，单条超长的丢掉那一条（不截半句），标签只留包里声明过的维度，说法拿不准的当「小心说」，版本填不对的填本月。最后用写作台自己的 `validate_entry` 再过一遍。
    - key 由标题定：`auto.` + 规范化标题的 sha256 前 10 位。
    - 用写作台的 `knowledge.add_drafts` 写：只插库里没有的 key、不碰包头和已有条目、一律存成待核、不带核对人、名字记「自动起草」，每插一条记一版。一批一写，中途停了已经写进去的留着。
-4. 每次请求之前先看预算：这一单已经花的（含之前几次认领）+ 这次最多会花的 > 单子预算 → 停，记 `budget`。
+4. 每次请求之前先看预算：这一单已经花的（含之前几次认领）+ 这次最多会花的 > 单子预算 → 停，记 `budget`。付得起才把这笔预留**先写进库**（带认领令牌）再发请求：进程在请求中途被强杀，库里也已经记着，僵尸回收以后从这个数往上记。写不进库就不发，交回排队。
+5. 服务端循环跑到上限会先暂停（`pause_turn`），这时把对话接着发一次。**每续一次之前**都重新查预算：回来的那几段照实算，下一段按「整段对话重发一遍 + 一次新请求的最坏估计」预留，同样先写进库；付不起就不续，半截的正文不用，记 `budget`。
+6. 搜索出错不算搜到：只有真回了结果的搜索才算数。一次请求一次都没搜成、而且是搜索服务那边暂时的错（`unavailable` / `too_many_requests`），当成暂时失败重试（同下面的超时），还不行放回排队；别的搜索错（搜法的问题）这一批就没有出处可用，条目全丢，接着下一批。
+7. 出处链接比对：先比整条；对不上再比「同一个页面」，只去掉 `utm_*`、`spm`、`from` 这类追踪参数，`?id=1` 和 `?id=2` 仍是两页（`checks.TRACKING_PARAMS`）。
 
 写作台的 `knowledge.py` 在这里有一份逐字节副本：`context_card/desk_contract/knowledge.py`，sha256 钉在 `context_card/desk_contract/__init__.py`（`KNOWLEDGE_SHA256`），`tests/test_knowledge_draft.py` 守着。写作台改了它，就把新文件原样拷过来、改 sha 和 `KNOWLEDGE_AW_COMMIT`，不要在副本上手改。
 
@@ -31,21 +34,21 @@
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `KNOWLEDGE_DRAFT_JOBS` | 关 | `1` 才起线程。 |
-| `KNOWLEDGE_DRAFT_MODEL` | `claude-sonnet-4-6` | 要能用模型自带的网页搜索。想要更强的可以换 `claude-opus-4-8` 之类（价目表里有的）；换成价目表里没有的，先在 `context_card/settings.py` 的 `PRICE_PER_M` 加一行再发版。 |
+| `KNOWLEDGE_DRAFT_MODEL` | 写作台模型库里最强的 Opus 档（`settings.DEFAULT_MODEL`） | 起草知识要的是对，量又不大，所以默认用一线的；想省钱换模型库里的 Sonnet 档。要能用模型自带的网页搜索。价先查 `knowledge_draft/settings.py` 的 `PRICE_PER_M`（写作台模型库的 Claude 档：官方价 × 中转倍率 1.8，和写作台同一个算法），再查背景卡的价目表；都没有的按最贵的价算，换模型库以外的先在 `PRICE_PER_M` 加一行再发版。这一档总是会思考，输出上限（含思考）定题 16000、查证 32000。 |
 | `KNOWLEDGE_DRAFT_ROUTE` | 配了中转就 `relay` | `relay` 走背景卡同一个中转端口（`CONTEXT_LLM_BASE_URL` + `CONTEXT_LLM_API_KEY`）；`pipeline` 走主流水线的模型路由（`claude-*` 落在当前激活的 Claude 中转）。 |
 | `KNOWLEDGE_DRAFT_SEARCH_TOOL` | `web_search_20250305` | 基础版，认得的端口最多；端口和模型都支持时可换 `web_search_20260318`。 |
-| `KNOWLEDGE_DRAFT_JOB_USD` | 6 | 一单最多花多少美元（含它的全部认领、重试和搜索费）。 |
+| `KNOWLEDGE_DRAFT_JOB_USD` | 10 | 一单最多花多少美元（含它的全部认领、重试和搜索费）。默认模型按中转价，20 条一单够做完。 |
 | `KNOWLEDGE_DRAFT_MONTHLY_USD` | 60 | 一个月（北京时间）全部单子最多花多少。到了以后排队的单子一律记 `monthly_cap`。 |
 | `KNOWLEDGE_DRAFT_SEARCHES_PER_TOPIC` | 3 | 每个题最多搜几次。 |
 | `KNOWLEDGE_DRAFT_STALE_MINUTES` / `_MAX_ATTEMPTS` / `_POLL_SECONDS` / `_CALL_TIMEOUT_SECONDS` | 20 / 2 / 30 / 600 | 僵尸回收、最多认领几次、轮询、单次请求超时。 |
 
-花多少按实价算：token 用背景卡同一张价目表（`context_card.settings.cost_usd`，缓存的 token 也按原价，偏保守），搜索按 Claude 官方价每次 $0.01。一单 20 条用 Sonnet 大概 $2～4（以单子上记的 `result.cost_usd` 为准）。心跳把到目前为止的花费写进单子的 `result.cost_usd`（含正在跑的那次请求的估计），进程被强杀也不少记。
+花多少按实价算：token 用 `knowledge_draft.settings.cost_usd`（缓存的 token 也按原价，偏保守），搜索按 Claude 官方价每次 $0.01。一单 20 条用默认模型按中转价估大概 $4～7（以单子上记的 `result.cost_usd` 为准；月度上限 $60 大约够 10 单上下）。每次发请求之前、以及心跳时，都把到目前为止的花费写进单子的 `result.cost_usd`（含正在跑的那次请求的预留），进程被强杀也不少记。
 
 ## 4. 上线顺序
 
 1. aw#229 合并，生产库跑迁移 030（owner 点头）。
 2. linkcheck 面板的「自动起草」上线（下单、采小红书摘要、看单子状态）。
-3. **先探一次**：在 worker 服务的 shell 里跑 `python -m knowledge_draft.probe`。它发一个很小的带搜索的请求（约 $0.02～0.05），打印路由、模型、搜了几次、搜到几个能用的出处、估算花费，不打印钥匙、不写库。`"verdict": "能用自带搜索"` 才往下走；搜了 0 次说明中转端口或这个模型不支持自带搜索，换 `KNOWLEDGE_DRAFT_MODEL` / `KNOWLEDGE_DRAFT_ROUTE` 再探。
+3. **先探一次**：在 worker 服务的 shell 里跑 `python -m knowledge_draft.probe`。它发一个很小的带搜索的请求（约 $0.05～0.15），打印路由、模型、搜了几次、真搜成几次（`ok_searches`）、搜到几个能用的出处、估算花费，不打印钥匙、不写库。`"verdict": "能用自带搜索"` 才往下走；搜了 0 次说明中转端口或这个模型不支持自带搜索，换 `KNOWLEDGE_DRAFT_MODEL` / `KNOWLEDGE_DRAFT_ROUTE` 再探；「搜索出错了」看 `search_errors`。
 4. worker 设 `KNOWLEDGE_DRAFT_JOBS=1` 重部署。启动日志有一行 `[knowledge] 知识起草线程启动 · … · table=ok · packs=ok · route=… · model=…`。
 
 ## 5. 单子停下来的类别（面板翻成中文，见 aw `knowledge_drafts.ERROR_WORDS`）
@@ -55,11 +58,12 @@
 | `no_web_search` | 第一批查证一次都没搜，或端口不认 web_search 工具 | 跑 probe；换模型或路由 |
 | `budget` | 到了单子预算 | 已经起草的留着；还要就再下一单，或调高 `KNOWLEDGE_DRAFT_JOB_USD` |
 | `monthly_cap` | 这个月的额度用完了 | 等下个月或调高 `KNOWLEDGE_DRAFT_MONTHLY_USD`（要 owner 点头） |
-| `model_error` | 连不上、一直 5xx / 超时（重试过了），或欠费、钥匙不对 | 看 worker 日志的 `class=`；中转站后台看额度和钥匙 |
+| `model_error` | 连不上、一直 5xx / 超时、搜索服务一直不可用（`class=search_unavailable`）（都重试过了），或欠费、钥匙不对 | 看 worker 日志的 `class=`；中转站后台看额度和钥匙 |
 | `bad_output` | 模型交回来的 JSON 一直解析不出来 | 过一会儿再下；连着出就换模型 |
 | `nothing_new` | 想到的题包里都有了，或者都没找到靠得住的出处 | 换个「要覆盖什么」的说法再下 |
 | `pack_gone` / `pack_full` | 包不在了 / 满了 | 退役几条不用的再下 |
 | `stale` | worker 重启或卡住，认领次数用完了 | 再下一单 |
+| `internal` | worker 自己出错，或预留写不进库（重试过了） | 看 worker 日志；再下一单 |
 
 起草进去过条目的单子，就算中途停下也记 `done`（条目留着，类别照记，面板一并显示）。超时、5xx 这类会自己重试（同一个请求最多再发 2 次，每次都入账），还不行放回排队，下一次认领从停下的地方接着起草（已经写进去的条目当「包里已有的」避开）。
 
