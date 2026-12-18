@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -31,7 +32,13 @@ from typing import Any
 
 from context_card.store import month_start_iso
 from knowledge_draft.drafting import Drafter, Ledger, Outcome, material_size
-from knowledge_draft.settings import Settings, is_priced, load
+from knowledge_draft.settings import (
+    Settings,
+    endpoint_host,
+    endpoint_key,
+    is_priced,
+    load,
+)
 from knowledge_draft.store import DraftStore
 
 logger = logging.getLogger("knowledge_draft")
@@ -143,10 +150,11 @@ class DraftRunner:
         self.table_ok = state.get("table") == "ok" and state.get("packs") == "ok"
         s = self.settings
         logger.info(
-            "[knowledge] 知识起草线程启动 · key_role=%s · table=%s · rows=%s · packs=%s · route=%s · model=%s"
-            " · search=%s · job_usd=%s · monthly_usd=%s · searches/topic=%s · stale=%smin · attempts<=%s",
-            state.get("key_role"), state.get("table"), state.get("rows"), state.get("packs"), s.route, s.model,
-            s.search_tool, s.job_usd, s.monthly_usd, s.searches_per_topic, s.stale_minutes, s.max_attempts,
+            "[knowledge] 知识起草线程启动 · key_role=%s · table=%s · rows=%s · packs=%s · route=%s · host=%s · model=%s"
+            " · price=x%s · search=%s · job_usd=%s · monthly_usd=%s · searches/topic=%s · stale=%smin · attempts<=%s",
+            state.get("key_role"), state.get("table"), state.get("rows"), state.get("packs"), s.route,
+            endpoint_host(s), s.model, s.price_multiplier, s.search_tool, s.job_usd, s.monthly_usd,
+            s.searches_per_topic, s.stale_minutes, s.max_attempts,
         )
         if not is_priced(s.model):
             logger.warning("[knowledge] 模型 %s 不在价目表里, 按最贵的价算, 单子多半很快以 budget 停下; "
@@ -247,7 +255,8 @@ class DraftRunner:
             return "lost"
         if not row:
             return "lost"
-        ledger = Ledger(self.settings.model, self.settings.job_usd, prior=_result_of(row))
+        ledger = Ledger(self.settings.model, self.settings.job_usd, prior=_result_of(row),
+                        multiplier=self.settings.price_multiplier)
         logger.info("[knowledge] job=%s pack=%s 开始起草 attempt=%d want=%s notes=%d prior_added=%d prior_cost=%.4f",
                     _id8(row_id), row.get("pack"), attempts, row.get("want"), material_size(row.get("material")),
                     ledger.added, ledger.cost)
@@ -344,16 +353,41 @@ class DraftRunner:
         logger.info("[knowledge] 知识起草线程退出")
 
 
+def start_probe_thread(probe_main: Callable[[list], int] | None = None) -> threading.Thread:
+    """后台跑一次 probe(KNOWLEDGE_DRAFT_PROBE_ON_START=1)。出错只记类名, 绝不碍着 worker。"""
+    def _run() -> None:
+        try:
+            if probe_main is None:
+                from knowledge_draft.probe import main as run_probe
+            else:
+                run_probe = probe_main
+            logger.info("[knowledge] 启动探针: 跑一次 probe(KNOWLEDGE_DRAFT_PROBE_ON_START=1, 探完把它删掉)")
+            code = run_probe([])
+            sys.stdout.flush()      # worker 的 stdout 接的是管道(块缓冲), 不冲的话 JSON 可能一直憋着不进日志
+            logger.info("[knowledge] 启动探针跑完 · exit=%s(0 = 能用自带搜索, 结果见上面那段 JSON)", code)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[knowledge] 启动探针出错(%s)", type(exc).__name__)
+
+    t = threading.Thread(target=_run, name="knowledge-probe", daemon=True)
+    t.start()
+    return t
+
+
 def start_knowledge_thread(
     stop_event: threading.Event,
     *,
     settings: Settings | None = None,
     store_factory: Callable[[], DraftStore] | None = None,
     llm: Any = None,
+    probe_main: Callable[[list], int] | None = None,
 ) -> threading.Thread | None:
     """KNOWLEDGE_DRAFT_JOBS=1 才起线程; 否则什么都不做, 返回 None。线程是 daemon; worker 停机时按线程上的
-    ``knowledge_idle`` 事件等它交回手上的单子(有上限), 见 worker/__main__.py。"""
+    ``knowledge_idle`` 事件等它交回手上的单子(有上限), 见 worker/__main__.py。
+
+    KNOWLEDGE_DRAFT_PROBE_ON_START=1 时另起一个后台线程跑一次 probe(不管开关开没开), 结果打在日志里。"""
     settings = settings or load()
+    if (os.environ.get("KNOWLEDGE_DRAFT_PROBE_ON_START") or "").strip() == "1":
+        start_probe_thread(probe_main)
     if not settings.jobs_enabled:
         logger.info("[knowledge] KNOWLEDGE_DRAFT_JOBS 未开(默认关), 知识起草线程不起")
         return None
@@ -375,10 +409,9 @@ def start_knowledge_thread(
         client = llm
         if client is None:
             from knowledge_draft.llm import SearchLLM
-            # 走中转时钥匙直接从环境变量交给客户端(不经 Settings, 不进日志)。
-            relay_key = os.environ.get("CONTEXT_LLM_API_KEY", "") if settings.route == "relay" else ""
+            # 钥匙直接从环境变量交给客户端(不经 Settings, 不进日志)。
             client = SearchLLM(timeout_seconds=settings.call_timeout_seconds, search_tool_type=settings.search_tool,
-                               relay_base_url=settings.relay_base_url, relay_api_key=relay_key)
+                               base_url=settings.endpoint_base_url, api_key=endpoint_key(settings))
         runner = DraftRunner(store, client, settings, stop_event=stop_event, idle=idle)
         try:
             runner.startup_probe()

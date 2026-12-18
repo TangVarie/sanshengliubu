@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import sys
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -20,14 +21,21 @@ from knowledge_draft import checks, drafting
 from knowledge_draft import llm as kllm
 from knowledge_draft.drafting import Drafter, Ledger
 from knowledge_draft.llm import CallError, SearchLLM, read_response
-from knowledge_draft.runner import DraftRunner, start_knowledge_thread
+from knowledge_draft.runner import (
+    DraftRunner,
+    start_knowledge_thread,
+    start_probe_thread,
+)
 from knowledge_draft.settings import (
     DEFAULT_MODEL,
+    OFFICIAL_BASE_URL,
     PRICE_PER_M,
     RELAY_PRICE_MULTIPLIER,
     SEARCH_USES_CAP,
     WEB_SEARCH_USD,
     Settings,
+    endpoint_host,
+    endpoint_key,
     load,
 )
 from knowledge_draft.settings import cost_usd as kd_cost
@@ -143,13 +151,17 @@ def test_prompts_are_generic_and_exclude_posts_as_sources():
 
 # ══════════════════════════ settings ══════════════════════════
 
+OWN_ENV = ("KNOWLEDGE_DRAFT_API_KEY", "KNOWLEDGE_DRAFT_BASE_URL", "KNOWLEDGE_DRAFT_PRICE_MULTIPLIER",
+           "KNOWLEDGE_DRAFT_PROBE_ON_START")
+
+
 def test_settings_default_off_and_route(monkeypatch):
-    for k in ("KNOWLEDGE_DRAFT_JOBS", "KNOWLEDGE_DRAFT_ROUTE", "KNOWLEDGE_DRAFT_MODEL", "KNOWLEDGE_DRAFT_SEARCH_TOOL",
-              "CONTEXT_LLM_BASE_URL", "CONTEXT_LLM_API_KEY"):
+    for k in OWN_ENV + ("KNOWLEDGE_DRAFT_JOBS", "KNOWLEDGE_DRAFT_ROUTE", "KNOWLEDGE_DRAFT_MODEL",
+                        "KNOWLEDGE_DRAFT_SEARCH_TOOL", "CONTEXT_LLM_BASE_URL", "CONTEXT_LLM_API_KEY"):
         monkeypatch.delenv(k, raising=False)
     s = load()
     assert not s.jobs_enabled and s.route == "pipeline" and s.model == DEFAULT_MODEL and s.job_usd == 10.0
-    assert s.search_tool == "web_search_20250305" and s.relay_base_url == ""
+    assert s.search_tool == "web_search_20250305" and s.endpoint_base_url == ""
     monkeypatch.setenv("CONTEXT_LLM_BASE_URL", "https://relay.example.com/v1")
     s = load()
     assert s.route == "pipeline"                                       # 只有地址没有钥匙: 不算配了中转
@@ -159,7 +171,7 @@ def test_settings_default_off_and_route(monkeypatch):
     monkeypatch.setenv("KNOWLEDGE_DRAFT_MODEL", "bad model name!")
     monkeypatch.setenv("KNOWLEDGE_DRAFT_SEARCHES_PER_TOPIC", "99")
     s = load()
-    assert s.jobs_enabled and s.route == "relay" and s.relay_base_url.startswith("https://relay")
+    assert s.jobs_enabled and s.route == "relay" and s.endpoint_base_url.startswith("https://relay")
     assert s.search_tool == "web_search_20250305" and s.model == DEFAULT_MODEL
     assert s.searches_per_topic == SEARCH_USES_CAP
     assert "dummy-not-a-key" not in repr(s)
@@ -730,3 +742,151 @@ def test_default_model_is_priced_from_the_desk_library_and_a_full_job_fits_the_d
     out = d.run(_job(want=20))
     assert (out.status, out.error_class) == ("done", None) and d.ledger.added == 20
     assert d.ledger.cost < s.job_usd
+
+
+
+# ══════════════════════════ 12-18 起草单独的端口(背景卡那个中转不跑自带搜索)══════════════════════════
+
+def _clear_routes(monkeypatch):
+    for k in OWN_ENV + ("KNOWLEDGE_DRAFT_ROUTE", "CONTEXT_LLM_BASE_URL", "CONTEXT_LLM_API_KEY"):
+        monkeypatch.delenv(k, raising=False)
+
+
+def test_own_key_wins_over_the_card_relay_and_defaults_to_the_official_api(monkeypatch):
+    _clear_routes(monkeypatch)
+    monkeypatch.setenv("CONTEXT_LLM_BASE_URL", "https://relay.example.com/v1")
+    monkeypatch.setenv("CONTEXT_LLM_API_KEY", "dummy-relay")
+    monkeypatch.setenv("KNOWLEDGE_DRAFT_API_KEY", "dummy-own")
+    s = load()
+    assert (s.route, s.endpoint_base_url, s.price_multiplier) == ("own", OFFICIAL_BASE_URL, 1.0)
+    assert endpoint_key(s) == "dummy-own" and endpoint_host(s) == "api.anthropic.com"
+    assert "dummy-own" not in repr(s) and "dummy-relay" not in repr(s)
+    # 起草走别的中转: 地址照填, 价默认按中转倍率(偏保守), 能用变量改
+    monkeypatch.setenv("KNOWLEDGE_DRAFT_BASE_URL", "https://other-relay.example.net/v1")
+    s = load()
+    assert (s.route, s.endpoint_base_url, s.price_multiplier) == (
+        "own", "https://other-relay.example.net/v1", RELAY_PRICE_MULTIPLIER)
+    assert endpoint_host(s) == "other-relay.example.net"
+    monkeypatch.setenv("KNOWLEDGE_DRAFT_PRICE_MULTIPLIER", "1.2")
+    assert load().price_multiplier == 1.2
+    for bad in ("0", "50", "abc"):
+        monkeypatch.setenv("KNOWLEDGE_DRAFT_PRICE_MULTIPLIER", bad)
+        assert load().price_multiplier == RELAY_PRICE_MULTIPLIER
+    # 点名 relay 照样能走背景卡的中转, 钥匙也跟着换
+    monkeypatch.setenv("KNOWLEDGE_DRAFT_ROUTE", "relay")
+    s = load()
+    assert (s.route, endpoint_key(s), s.price_multiplier) == ("relay", "dummy-relay", RELAY_PRICE_MULTIPLIER)
+
+
+def test_an_explicit_official_endpoint_is_priced_at_official_rates(monkeypatch):
+    _clear_routes(monkeypatch)
+    monkeypatch.setenv("KNOWLEDGE_DRAFT_API_KEY", "dummy-own")
+    for url in ("https://api.anthropic.com", "https://api.anthropic.com/v1", "https://API.anthropic.com/v1/"):
+        monkeypatch.setenv("KNOWLEDGE_DRAFT_BASE_URL", url)
+        s = load()
+        assert (s.route, s.endpoint_base_url, s.price_multiplier) == ("own", url, 1.0)
+    # 背景卡的中转地址要是填成官方的, 点名 relay 也按官方价
+    monkeypatch.delenv("KNOWLEDGE_DRAFT_API_KEY")
+    monkeypatch.setenv("CONTEXT_LLM_BASE_URL", "https://api.anthropic.com/v1")
+    monkeypatch.setenv("CONTEXT_LLM_API_KEY", "dummy-relay")
+    assert (load().route, load().price_multiplier) == ("relay", 1.0)
+    # 长得像但不是官方主机的, 照中转倍率
+    for url in ("https://api.anthropic.com.relay.example.net/v1", "api.anthropic.com"):
+        monkeypatch.setenv("CONTEXT_LLM_BASE_URL", url)
+        assert load().price_multiplier == RELAY_PRICE_MULTIPLIER
+
+
+def test_a_named_route_that_is_not_configured_falls_back(monkeypatch):
+    _clear_routes(monkeypatch)
+    monkeypatch.setenv("KNOWLEDGE_DRAFT_ROUTE", "own")                 # 点名 own 但没钥匙
+    s = load()
+    assert (s.route, s.endpoint_base_url, endpoint_key(s), endpoint_host(s)) == ("pipeline", "", "", "pipeline")
+    monkeypatch.setenv("CONTEXT_LLM_BASE_URL", "https://relay.example.com")
+    monkeypatch.setenv("CONTEXT_LLM_API_KEY", "dummy-relay")
+    assert load().route == "relay"
+
+
+def test_price_multiplier_reaches_the_ledger():
+    official = kd_cost(DEFAULT_MODEL, 1_000_000, 1_000_000, 1.0)
+    assert official == pytest.approx(24.0)                              # 官方价 $4 + $20
+    assert kd_cost(DEFAULT_MODEL, 1_000_000, 1_000_000) == pytest.approx(24.0 * RELAY_PRICE_MULTIPLIER)
+    assert Ledger(DEFAULT_MODEL, 10, multiplier=1.0).price(1_000_000, 1_000_000, 2) == pytest.approx(24.02)
+    assert Ledger(DEFAULT_MODEL, 10).price(1_000_000, 0) == pytest.approx(4.0 * RELAY_PRICE_MULTIPLIER)
+
+
+def test_runner_builds_the_ledger_with_the_settings_multiplier():
+    db = _db()
+    _jobs(db).append(_job())
+    llm = FakeSearchLLM([_topics_resp(["新题一"]), _search_resp([_entry("新题一")], cost=(1_000_000, 0))])
+    r = _runner(db, llm, settings=_settings(model=DEFAULT_MODEL, price_multiplier=1.0, job_usd=10.0))
+    r.heartbeat_seconds = 3600
+    r.startup_probe()
+    assert r.tick() == "done"
+    cost = float(_jobs(db)[0]["result"]["cost_usd"])
+    assert cost == pytest.approx(4.0 + WEB_SEARCH_USD * 1, abs=0.05)    # 官方价, 不乘中转倍率
+
+
+def test_probe_on_start_runs_once_in_the_background_even_with_jobs_off(monkeypatch):
+    calls: list = []
+    monkeypatch.setenv("KNOWLEDGE_DRAFT_PROBE_ON_START", "1")
+    monkeypatch.delenv("KNOWLEDGE_DRAFT_JOBS", raising=False)
+    assert start_knowledge_thread(threading.Event(), probe_main=lambda argv: calls.append(argv) or 0) is None
+    deadline = time.monotonic() + 3
+    while not calls and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert calls == [[]]
+    monkeypatch.delenv("KNOWLEDGE_DRAFT_PROBE_ON_START")
+    assert start_knowledge_thread(threading.Event(), probe_main=lambda argv: calls.append(argv) or 0) is None
+    time.sleep(0.1)
+    assert calls == [[]]                                                 # 没设就不探
+
+
+def test_a_crashing_probe_never_takes_the_worker_down(caplog):
+    def boom(argv):
+        raise RuntimeError("dummy-secret-in-message")
+
+    with caplog.at_level(logging.WARNING, logger="knowledge_draft"):
+        start_probe_thread(boom).join(3)
+    assert "RuntimeError" in caplog.text and "dummy-secret-in-message" not in caplog.text
+
+
+def test_the_startup_probe_flushes_its_json_into_the_log(monkeypatch):
+    """worker 的 stdout 是管道(块缓冲): 探针跑完要冲一下, 不然 JSON 可能憋在缓冲里一直不进日志。"""
+    import io
+
+    class _Piped(io.StringIO):
+        flushed = ""
+
+        def flush(self):
+            self.flushed = self.getvalue()
+            super().flush()
+
+    piped = _Piped()
+    monkeypatch.setattr(sys, "stdout", piped)
+    start_probe_thread(lambda argv: print('{"ok_searches": 1}') or 0).join(3)
+    assert '"ok_searches": 1' in piped.flushed
+
+
+def test_probe_prints_route_host_and_multiplier_but_never_the_key(monkeypatch, capsys):
+    from knowledge_draft import probe
+
+    _clear_routes(monkeypatch)
+    monkeypatch.setenv("KNOWLEDGE_DRAFT_API_KEY", "dummy-own-key")
+    seen: dict = {}
+
+    class _Fake:
+        def __init__(self, **kw):
+            seen.update(kw)
+
+        def call(self, **kw):
+            return {"searches": 1, "ok_searches": 1, "results": [{"url": GOOD_URL, "title": "甲"}],
+                    "search_errors": [], "continuations": 0, "stop_reason": "end_turn",
+                    "input_tokens": 1000, "output_tokens": 100}
+
+    monkeypatch.setattr(probe, "SearchLLM", _Fake)
+    assert probe.main([]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert (out["route"], out["host"], out["price_multiplier"]) == ("own", "api.anthropic.com", 1.0)
+    assert out["verdict"] == "能用自带搜索" and out["est_cost_usd"] == pytest.approx(0.006 + 0.01, abs=1e-4)
+    assert seen["base_url"] == OFFICIAL_BASE_URL and seen["api_key"] == "dummy-own-key"
+    assert "dummy-own-key" not in json.dumps(out)
