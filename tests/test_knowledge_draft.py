@@ -1038,3 +1038,18 @@ def test_only_batches_with_user_view_topics_search_post_sites():
     assert llm.calls[2].get("allow_posts") is True and "合成用户题一" in llm.calls[2]["user"]
     titles = sorted(r["title"] for r in db.rows("autowriter", "knowledge_entries"))
     assert titles == ["合成事实题一", "合成用户题一"]
+
+
+def test_a_user_view_entry_can_only_cite_notes_this_batch_was_shown():
+    """查证那一批只给了 N2: 交回来引 N1(摘要里有、但这一批没给看)不算依据。"""
+    db = _db()
+    topics = {"text": json.dumps({"topics": [{"title": "合成用户题甲", "kind": "场景", "view": "user",
+                                              "notes": ["N2"]}]}, ensure_ascii=False),
+              "searches": 0, "ok_searches": 0, "results": [], "search_errors": [], "input_tokens": 800,
+              "output_tokens": 200, "stop_reason": "end_turn", "continuations": 0}
+    llm = FakeSearchLLM([topics, _search_resp([_user_entry("合成用户题甲", notes=["N1"]),
+                                               _user_entry("合成用户题乙", notes=["N2"])], searches=0, urls=())])
+    d = _drafter(db, llm)
+    d.run(_job(material=MATERIAL, want=5))
+    rows = [r for r in db.rows("autowriter", "knowledge_entries") if r["entry_key"].startswith("auto.")]
+    assert [r["title"] for r in rows] == ["合成用户题乙"] and d.ledger.as_result()["dropped"] == 1

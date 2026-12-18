@@ -408,11 +408,12 @@ class Drafter:
             parsed_batches += 1
             allowed = checks.allowed_sources(resp.get("results") or [])
             ugc = checks.ugc_sources(resp.get("results") or [])
+            shown = {r: notes[r] for t in batch if t.get("view") == "user" for r in t.get("notes") or [] if r in notes}
             shaped, dropped, dup, user_view = [], 0, 0, 0
             why_dropped: dict[str, int] = {}
             for raw in data.get("entries") if isinstance(data.get("entries"), list) else []:
                 entry, why = checks.shape_entry(raw, facets=facets, allowed=allowed, as_of_default=as_of,
-                                                ugc=ugc, notes=notes)
+                                                ugc=ugc, notes=shown)    # 只认这一批真给模型看过的摘录
                 if entry is None:
                     dropped += 1
                     why_dropped[why] = why_dropped.get(why, 0) + 1
