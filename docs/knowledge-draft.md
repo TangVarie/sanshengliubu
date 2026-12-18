@@ -37,7 +37,7 @@
 | `KNOWLEDGE_DRAFT_MODEL` | 写作台模型库里最强的 Opus 档（`settings.DEFAULT_MODEL`） | 起草知识要的是对，量又不大，所以默认用一线的；想省钱换模型库里的 Sonnet 档。要能用模型自带的网页搜索。价先查 `knowledge_draft/settings.py` 的 `PRICE_PER_M`（写作台模型库的 Claude 档：官方价 × 中转倍率 1.8，和写作台同一个算法），再查背景卡的价目表；都没有的按最贵的价算，换模型库以外的先在 `PRICE_PER_M` 加一行再发版。这一档总是会思考，输出上限（含思考）定题 16000、查证 32000。 |
 | `KNOWLEDGE_DRAFT_API_KEY` | 不配 | **起草自己的钥匙**（owner 在 Railway 的 worker 服务上填，不进日志）。配了就走 `own`：起草单独走这把钥匙的端口，不和背景卡共用中转。12-18 在 worker 里探过，背景卡那个中转不跑模型自带的网页搜索（把搜索当成要我们自己执行的工具交回来，`stop_reason=tool_use`、搜了 0 次），所以起草要单独的端口。 |
 | `KNOWLEDGE_DRAFT_BASE_URL` | Anthropic 官方 API | 起草端口的地址；不填就是官方 API（`settings.OFFICIAL_BASE_URL`）。换别的中转就填它的地址（写不写结尾的 `/v1` 都行），那个中转得真跑 `web_search` 服务端工具，上线前先探。 |
-| `KNOWLEDGE_DRAFT_PRICE_MULTIPLIER` | 官方 API = 1，别的端口 = 1.8 | 价按官方价乘几（0.1～10），只影响预算怎么算。 |
+| `KNOWLEDGE_DRAFT_PRICE_MULTIPLIER` | 端口是官方 API（主机名 `api.anthropic.com`，地址写没写都算）= 1，别的端口 = 1.8 | 价按官方价乘几（0.1～10），只影响预算怎么算。 |
 | `KNOWLEDGE_DRAFT_PROBE_ON_START` | 不配 | `1` = worker 每次启动在后台跑一次 probe（约 $0.03），结果打在日志里，不管开关开没开。探完删掉，不然每次部署都探一次。 |
 | `KNOWLEDGE_DRAFT_ROUTE` | 有起草钥匙就 `own`，否则配了中转就 `relay`，否则 `pipeline` | `own` 走上面那把钥匙；`relay` 走背景卡同一个中转端口（`CONTEXT_LLM_BASE_URL` + `CONTEXT_LLM_API_KEY`）；`pipeline` 走主流水线的模型路由（`claude-*` 落在当前激活的 Claude 中转；12-18 worker 上没有激活的 Claude 中转）。点名的那条没配齐，就照不设的规矩选。 |
 | `KNOWLEDGE_DRAFT_SEARCH_TOOL` | `web_search_20250305` | 基础版，认得的端口最多；端口和模型都支持时可换 `web_search_20260318`。 |

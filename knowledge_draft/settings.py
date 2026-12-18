@@ -13,7 +13,7 @@
                                      自带的网页搜索(把搜索当成要我们自己执行的工具交回来, 一次都没搜), 所以起草要单独的端口。
   KNOWLEDGE_DRAFT_BASE_URL           起草端口的地址; 不设 = Anthropic 官方 API(OFFICIAL_BASE_URL)。换别的中转时填它的地址
                                      (写不写结尾的 /v1 都行), 那个中转得真跑 web_search 服务端工具, 上线前先探。
-  KNOWLEDGE_DRAFT_PRICE_MULTIPLIER   价按官方价乘几, 0.1～10。不设: own 走官方 API = 1(官方价); 别的端口 = RELAY_PRICE_MULTIPLIER
+  KNOWLEDGE_DRAFT_PRICE_MULTIPLIER   价按官方价乘几, 0.1～10。不设: 端口是官方 API(api.anthropic.com, 不管哪条路由、地址写没写) = 1(官方价); 别的端口 = RELAY_PRICE_MULTIPLIER
                                      (写作台那个中转的倍率, 偏保守)。只影响预算怎么算, 不影响请求。
   KNOWLEDGE_DRAFT_PROBE_ON_START     1 = worker 每次启动在后台跑一次 probe(同 python -m knowledge_draft.probe, 约 $0.03),
                                      结果打在日志里; 不管 KNOWLEDGE_DRAFT_JOBS 开没开。探完把它删掉(不然每次部署都探一次)。
@@ -129,7 +129,12 @@ class Settings:
     call_timeout_seconds: float = 600.0
 
 
-def _multiplier(route: str, own_base: str) -> float:
+def is_official(endpoint: str) -> bool:
+    """端口是不是官方 API: 按主机名认(大小写、末尾的 /v1 都不管), 不看变量填没填。"""
+    return bool(endpoint) and urlsplit(endpoint).hostname == urlsplit(OFFICIAL_BASE_URL).hostname
+
+
+def _multiplier(endpoint: str) -> float:
     raw = (os.environ.get("KNOWLEDGE_DRAFT_PRICE_MULTIPLIER") or "").strip()
     try:
         v = float(raw)
@@ -137,7 +142,7 @@ def _multiplier(route: str, own_base: str) -> float:
             return v
     except ValueError:
         pass
-    return 1.0 if (route == "own" and not own_base) else RELAY_PRICE_MULTIPLIER
+    return 1.0 if is_official(endpoint) else RELAY_PRICE_MULTIPLIER
 
 
 def load() -> Settings:
@@ -156,7 +161,7 @@ def load() -> Settings:
         model=_model_name("KNOWLEDGE_DRAFT_MODEL", DEFAULT_MODEL),
         route=route,
         endpoint_base_url=endpoint,
-        price_multiplier=_multiplier(route, own_base),
+        price_multiplier=_multiplier(endpoint),
         search_tool=tool if tool in SEARCH_TOOLS else SEARCH_TOOLS[0],
         job_usd=_env_float("KNOWLEDGE_DRAFT_JOB_USD", 10.0, minimum=0.1),
         monthly_usd=_env_float("KNOWLEDGE_DRAFT_MONTHLY_USD", 60.0, minimum=0.1),

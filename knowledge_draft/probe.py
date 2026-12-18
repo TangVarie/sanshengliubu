@@ -43,7 +43,7 @@ def main(argv: list[str] | None = None) -> int:
         resp = llm.call(model=s.model, system=SYSTEM, user=USER, max_tokens=PROBE_MAX_TOKENS, max_searches=2)
     except CallError as err:
         out.update({"ok": False, "error_class": err.cls, "status": err.status})
-        print(json.dumps(out, ensure_ascii=False, indent=2))
+        print(json.dumps(out, ensure_ascii=False, indent=2), flush=True)
         return 2
     allowed = checks.allowed_sources(resp["results"])
     out.update({
@@ -59,7 +59,7 @@ def main(argv: list[str] | None = None) -> int:
                     else "搜索出错了: 看 search_errors" if resp["search_errors"]
                     else "没真搜到: 自动起草会以 no_web_search 停下"),
     })
-    print(json.dumps(out, ensure_ascii=False, indent=2))
+    print(json.dumps(out, ensure_ascii=False, indent=2), flush=True)
     return 0 if resp["ok_searches"] > 0 else 1
 
 

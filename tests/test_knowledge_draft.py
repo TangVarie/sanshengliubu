@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import sys
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -777,6 +778,24 @@ def test_own_key_wins_over_the_card_relay_and_defaults_to_the_official_api(monke
     assert (s.route, endpoint_key(s), s.price_multiplier) == ("relay", "dummy-relay", RELAY_PRICE_MULTIPLIER)
 
 
+def test_an_explicit_official_endpoint_is_priced_at_official_rates(monkeypatch):
+    _clear_routes(monkeypatch)
+    monkeypatch.setenv("KNOWLEDGE_DRAFT_API_KEY", "dummy-own")
+    for url in ("https://api.anthropic.com", "https://api.anthropic.com/v1", "https://API.anthropic.com/v1/"):
+        monkeypatch.setenv("KNOWLEDGE_DRAFT_BASE_URL", url)
+        s = load()
+        assert (s.route, s.endpoint_base_url, s.price_multiplier) == ("own", url, 1.0)
+    # 背景卡的中转地址要是填成官方的, 点名 relay 也按官方价
+    monkeypatch.delenv("KNOWLEDGE_DRAFT_API_KEY")
+    monkeypatch.setenv("CONTEXT_LLM_BASE_URL", "https://api.anthropic.com/v1")
+    monkeypatch.setenv("CONTEXT_LLM_API_KEY", "dummy-relay")
+    assert (load().route, load().price_multiplier) == ("relay", 1.0)
+    # 长得像但不是官方主机的, 照中转倍率
+    for url in ("https://api.anthropic.com.relay.example.net/v1", "api.anthropic.com"):
+        monkeypatch.setenv("CONTEXT_LLM_BASE_URL", url)
+        assert load().price_multiplier == RELAY_PRICE_MULTIPLIER
+
+
 def test_a_named_route_that_is_not_configured_falls_back(monkeypatch):
     _clear_routes(monkeypatch)
     monkeypatch.setenv("KNOWLEDGE_DRAFT_ROUTE", "own")                 # 点名 own 但没钥匙
@@ -829,6 +848,23 @@ def test_a_crashing_probe_never_takes_the_worker_down(caplog):
     with caplog.at_level(logging.WARNING, logger="knowledge_draft"):
         start_probe_thread(boom).join(3)
     assert "RuntimeError" in caplog.text and "dummy-secret-in-message" not in caplog.text
+
+
+def test_the_startup_probe_flushes_its_json_into_the_log(monkeypatch):
+    """worker 的 stdout 是管道(块缓冲): 探针跑完要冲一下, 不然 JSON 可能憋在缓冲里一直不进日志。"""
+    import io
+
+    class _Piped(io.StringIO):
+        flushed = ""
+
+        def flush(self):
+            self.flushed = self.getvalue()
+            super().flush()
+
+    piped = _Piped()
+    monkeypatch.setattr(sys, "stdout", piped)
+    start_probe_thread(lambda argv: print('{"ok_searches": 1}') or 0).join(3)
+    assert '"ok_searches": 1' in piped.flushed
 
 
 def test_probe_prints_route_host_and_multiplier_but_never_the_key(monkeypatch, capsys):

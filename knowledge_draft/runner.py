@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -362,6 +363,7 @@ def start_probe_thread(probe_main: Callable[[list], int] | None = None) -> threa
                 run_probe = probe_main
             logger.info("[knowledge] 启动探针: 跑一次 probe(KNOWLEDGE_DRAFT_PROBE_ON_START=1, 探完把它删掉)")
             code = run_probe([])
+            sys.stdout.flush()      # worker 的 stdout 接的是管道(块缓冲), 不冲的话 JSON 可能一直憋着不进日志
             logger.info("[knowledge] 启动探针跑完 · exit=%s(0 = 能用自带搜索, 结果见上面那段 JSON)", code)
         except Exception as exc:  # noqa: BLE001
             logger.warning("[knowledge] 启动探针出错(%s)", type(exc).__name__)
